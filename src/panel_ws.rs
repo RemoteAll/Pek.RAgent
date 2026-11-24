@@ -1771,6 +1771,10 @@ fn apps_payload(
         sig.push_str(&st.pid.to_string());
         sig.push('|');
         sig.push_str(&st.health_fails.to_string());
+        sig.push('|');
+        // 健康检查地址也进签名：平台靠它识别「这是哪个面板」（如 DH.IOT 的
+        // `http://127.0.0.1:11880/api/ping`）→ 代报云平台的版本/端口（2026-11-24）
+        sig.push_str(cfg.health_check.as_deref().unwrap_or(""));
         sig.push(';');
     }
     let cache = APPS_SIGNATURE.get_or_init(|| std::sync::Mutex::new(String::new()));
@@ -1794,6 +1798,10 @@ fn apps_payload(
                     "running": st.running,
                     "pid": st.pid,
                     "healthFails": st.health_fails,
+                    // 健康检查地址（如 `http://127.0.0.1:11880/api/ping`）：
+                    // 平台据此**代报**云平台的版本 / 面板端口 / MQTT 端口（不用在每套
+                    // DH.IOT 里填平台地址，也不用平台一台台人工登记；2026-11-24）
+                    "healthCheck": cfg.health_check.clone().unwrap_or_default(),
                 })
             })
             .collect(),
