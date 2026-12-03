@@ -20,6 +20,8 @@ Pek.RAgent 一键发布打包（Windows 主机）
   - cargo-zigbuild：cargo install --locked cargo-zigbuild      （缺失时自动安装）
   - rustup 目标组件（缺失时自动安装）：
       x86_64 / aarch64 / riscv64gc / loongarch64 的 -unknown-linux-musl
+  - loongarch64 无需特殊工具链：rustc 1.100+ 的 pre_link_args "-Wl,--no-rosegment"
+      由 tools\zig-proxy 代理自动过滤（zig 的 loongarch 后端不支持该参数；代理首次打包时自动编译）
   - zig 可执行文件（查找顺序：CARGO_ZIGBUILD_ZIG_PATH → G:\Tools\zig → 项目 tools\zig
       → 自动从清华 PyPI 镜像下载到 tools\zig）
   国内加速示例（自动安装 Rust 目标组件时可先设置）：
@@ -186,6 +188,35 @@ if (Test-Want 'windows') {
 }
 
 # ---- Linux（zig 交叉编译，多目标） ----
+# loongarch64：rustc 1.100.0 起给该目标加了 pre_link_args "-Wl,--no-rosegment"，
+# 而 zig（0.16/0.17）的 loongarch 后端 driver 不认该参数 → 链接失败
+# （error: unsupported linker arg: --no-rosegment）。1.99 及更早本来就不传该参数。
+# 处置：仅对该目标把 CARGO_ZIGBUILD_ZIG_PATH 指向 tools\zig-proxy 代理（Rust 写的极小转发器），
+# 代理原样转发全部参数、只剔除这一个 flag（其余目标仍直接用真 zig）。
+# .cmd 包装不可行：cargo-zigbuild 内部只接受真实可执行文件，非 exe 会回退到默认 zig。
+$ZigProxySrc = Join-Path $root 'tools\zig-proxy\main.rs'
+$ZigProxy = Join-Path $root 'tools\zig-proxy\zig-proxy.exe'
+
+# 调 rustup 并返回 {Code, Out}：rustup 的 info: 输出走 stderr，在 $ErrorActionPreference='Stop'
+# 下会被当成终止错误，故临时放宽并合并输出。
+function Invoke-Rustup([string[]]$RustupArgs) {
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $out = & rustup @RustupArgs 2>&1 | ForEach-Object { [string]$_ }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    return [pscustomobject]@{ Code = $code; Out = ($out -join "`n") }
+}
+
+# 确保目标的标准库组件就绪（默认工具链）：缺失时自动 rustup target add。
+function Ensure-RustTarget([string]$Target) {
+    $installed = (Invoke-Rustup @('target', 'list', '--installed')).Out
+    if ($installed -notmatch [regex]::Escape($Target)) {
+        Write-Host "== 首次需要：rustup target add $Target =="
+        $r = Invoke-Rustup @('target', 'add', $Target)
+        if ($r.Code -ne 0) { throw "缺少目标 $Target：请先执行 rustup target add $Target 后重试（exit $($r.Code)）：`n$($r.Out)" }
+    }
+}
+
 $linuxTargets = @()
 if (Test-Want 'linux') { $linuxTargets += 'x86_64-unknown-linux-musl' }
 if (Test-Want 'linux-arm64') { $linuxTargets += 'aarch64-unknown-linux-musl' }
@@ -237,20 +268,44 @@ with tarfile.open(dst, 'w:gz') as t:
         Set-Content -Path $helper -Value $pyCode -Encoding ASCII
     }
 
-    $installed = (rustup target list --installed) -join ' '
     foreach ($t in $linuxTargets) {
-        if ($installed -notlike "*$t*") {
-            Write-Host "== 首次需要：rustup target add $t =="
-            rustup target add $t
-            if ($LASTEXITCODE -ne 0) { throw "缺少目标 $t：请先执行 rustup target add $t 后重试" }
-        }
+        Ensure-RustTarget -Target $t
 
         Write-Host "== Linux 交叉构建：$t（cargo-zigbuild，增量） =="
+        # loongarch64 用包装脚本过滤 rustc 1.100+ 的 -Wl,--no-rosegment（zig 不认该参数）
+        $isLoongArch = $t -eq 'loongarch64-unknown-linux-musl'
+        $prevZigPath = $env:CARGO_ZIGBUILD_ZIG_PATH
+        if ($isLoongArch) {
+            # 代理 exe 缺失或源码更新时自动编译（rustc -O，秒级）
+            $needBuild = (-not (Test-Path $ZigProxy))
+            if (-not $needBuild -and (Test-Path $ZigProxySrc)) {
+                $needBuild = (Get-Item $ZigProxySrc).LastWriteTimeUtc -gt (Get-Item $ZigProxy).LastWriteTimeUtc
+            }
+            if ($needBuild) {
+                if (-not (Test-Path $ZigProxySrc)) { throw "缺少 zig 参数代理源码：$ZigProxySrc" }
+                Write-Host "== 构建 zig 参数代理：$ZigProxy =="
+                $prevEapProxy = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+                & rustc -O $ZigProxySrc -o $ZigProxy 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+                $proxyCode = $LASTEXITCODE; $ErrorActionPreference = $prevEapProxy
+                if ($proxyCode -ne 0) { throw "构建 zig 参数代理失败（rustc exit $proxyCode）：$ZigProxySrc" }
+            }
+            $env:PEK_ZIG_REAL = $zig
+            $env:CARGO_ZIGBUILD_ZIG_PATH = $ZigProxy
+        }
         # 原生命令 stderr（zig 链接器提示等）不应在 Stop 下变成终止错误：临时放宽 + 2>&1 捕获回显
         $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        cargo zigbuild --release --locked --target $t 2>&1 | ForEach-Object { Write-Host ([string]$_) }
-        $code = $LASTEXITCODE; $ErrorActionPreference = $prevEap
-        if ($code -ne 0) { throw "交叉构建失败：$t" }
+        try {
+            cargo zigbuild --release --locked --target $t 2>&1 | ForEach-Object { Write-Host ([string]$_) }
+            $code = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+            if ($isLoongArch) {
+                if ($prevZigPath) { $env:CARGO_ZIGBUILD_ZIG_PATH = $prevZigPath }
+                else { Remove-Item Env:CARGO_ZIGBUILD_ZIG_PATH -ErrorAction SilentlyContinue }
+                Remove-Item Env:PEK_ZIG_REAL -ErrorAction SilentlyContinue
+            }
+        }
+        if ($code -ne 0) { throw "交叉构建失败：$t（exit $code）" }
 
         $bin = "target\$t\release\pek-ragent"
         $tgz = "dist\pek-ragent-v$ver-$t.tar.gz"

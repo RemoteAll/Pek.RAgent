@@ -20,6 +20,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 | cargo-zigbuild | Linux 交叉编译封装 | 0.23.x | 0.23.4 |
 | zig | 交叉链接器（自带 libc） | 0.13+ | 0.16.0 |
 | rustup 目标组件（musl） | Linux 各架构标准库 | — | x86_64 / aarch64 / riscv64gc / loongarch64 |
+| zig 参数代理（仅 loongarch64） | 过滤 rustc 1.100+ 的 `-Wl,--no-rosegment`（zig 的 loongarch 后端不支持） | 随仓库 | `tools/zig-proxy`（首次打包自动编译） |
 | python（可选） | tar.gz 打包时写入执行位 | 3.x | 3.12 |
 
 ## 2. 逐条安装命令
@@ -31,6 +32,14 @@ $env:RUSTUP_DIST_SERVER = 'https://mirrors.tuna.tsinghua.edu.cn/rustup'
 $env:RUSTUP_UPDATE_ROOT = 'https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup'
 rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl riscv64gc-unknown-linux-musl loongarch64-unknown-linux-musl
 ```
+
+> **loongarch64 特殊处理（2026-12-03）**：rustc 1.100.0 给 `loongarch64-unknown-linux-musl` 新增了
+> `pre_link_args: ["-Wl,--no-rosegment"]`，zig 0.16/0.17 的 loongarch 后端不支持 → 链接报
+> `error: unsupported linker arg: --no-rosegment`。
+>
+> `scripts/build-release.ps1` 对该目标自动把 `CARGO_ZIGBUILD_ZIG_PATH` 指向
+> `tools/zig-proxy`（Rust 代理，原样转发全部参数、只剔除这一个 flag；首次打包自动 `rustc -O` 编译），
+> 其它目标仍直接用真 zig；**无需降级 rustc，也不需要额外工具链**。
 
 ### 2.2 cargo-zigbuild
 
