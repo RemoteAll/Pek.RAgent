@@ -94,6 +94,12 @@ pub struct AgentConfig {
     /// 旧书签 `http://` 会被自动 301 到 https（不会连不上）；首次访问前需导入一次证书信任。
     /// **修改后重启服务生效**
     pub tls: bool,
+    /// 回环明文放行前缀（分号/逗号分隔；**空 = 只保留内置 `/ipdb`**）。
+    ///
+    /// 开启 `tls` 后，本机其它程序用 `http://127.0.0.1:端口` 调控制接口会拿到 301；此处列出的路径前缀
+    /// 对**回环对端**走明文不跳转（外部访问仍然 301 → https）。`/ipdb` 始终保留。
+    /// 如需让子服务的「后台重启服务」按钮可用，加入 `/RestartService;/star`。
+    pub plain_allow_loopback_prefixes: String,
     /// 流量历史保留天数（SQLite 每日归档 `Data/traffic.db`，模型见 `Entity/Model.xml`）。默认 90；0 = 永久保留
     pub traffic_history_days: u32,
     /// 日志清理自定义路径（分号分隔；目录=清空内容、文件=截断清空）。
@@ -200,6 +206,8 @@ impl Default for AgentConfig {
             port_traffic_ports: String::new(),
             // 面板 HTTPS：默认开启（同端口切换；明文请求自动 301 到 https）
             tls: true,
+            // 回环明文放行：至少保留 /ipdb（本机 IP 库镜像内置项）
+            plain_allow_loopback_prefixes: "/ipdb".to_string(),
             // 流量历史：每日归档保留 90 天（0 = 永久）
             traffic_history_days: 90,
             log_cleanup_paths: String::new(),
@@ -747,6 +755,9 @@ fn config_from_json(root: &Json) -> AgentConfig {
     if let Some(v) = bool_of(obj, "Tls") {
         cfg.tls = v;
     }
+    if let Some(v) = text_of(obj, "PlainAllowLoopbackPrefixes") {
+        cfg.plain_allow_loopback_prefixes = v;
+    }
     if let Some(v) = text_of(obj, "PortTrafficPorts") {
         cfg.port_traffic_ports = v;
     }
@@ -955,6 +966,10 @@ fn render_xml(cfg: &AgentConfig, current: Option<&str>) -> Result<String, String
         push("PortTraffic", bool_text(cfg.port_traffic));
         push("PortTrafficPorts", cfg.port_traffic_ports.clone());
         push("Tls", bool_text(cfg.tls));
+        push(
+            "PlainAllowLoopbackPrefixes",
+            cfg.plain_allow_loopback_prefixes.clone(),
+        );
         push("TrafficHistoryDays", cfg.traffic_history_days.to_string());
         push("LogCleanupPaths", cfg.log_cleanup_paths.clone());
         push("CertManagedSites", cfg.cert_managed_sites.clone());

@@ -68,6 +68,10 @@
   <PortTrafficPorts></PortTrafficPorts>
   <!--面板 HTTPS。默认 true（同端口切换，不额外占端口）：浏览器用 https://内网IP:端口 访问，旧书签 http:// 会自动 301 到 https（不会连不上）；自签叶子证书 CA:FALSE，SAN 自动含本机全部网卡 IP，有效期 10 年，证书落 Config/keys/panel.pem，首次访问前下载并导入该证书信任即可绿锁直开。修改需重启服务后生效-->
   <Tls>true</Tls>
+  <!--回环明文放行前缀（高级选项，面板配置页不展示）。开启 Tls 后，本机其它程序用 http://127.0.0.1:端口 调控制接口会拿到 301；
+      这里列出的路径前缀（分号/逗号分隔，仅对回环对端生效）走明文不跳转。/ipdb 为 IP 库镜像内置项，始终保留；
+      要让本项目的「后台重启服务」按钮可用，把 /RestartService 与 /star 加进来（如：/ipdb;/RestartService;/star）--> 
+  <PlainAllowLoopbackPrefixes>/ipdb</PlainAllowLoopbackPrefixes>
   <!--流量历史保留天数。每日归档落 SQLite（Data/traffic.db，Pek.RCode 按 Entity/Model.xml 模型管理）；默认 90（7~3650），0 = 永久保留-->
   <TrafficHistoryDays>90</TrafficHistoryDays>
   <!--日志清理自定义路径（高级选项，面板配置页不展示；仅直接编辑本文件时使用）。“日志清理”页额外扫描的路径，分号分隔；目录=清空内容、文件=截断清空-->

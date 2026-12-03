@@ -96,17 +96,19 @@ pub fn start(
                     &[if https { "https" } else { "http" }, &addr],
                 );
 
-                let router = build_router(manager, port);
+                let router = build_router(manager.clone(), port);
                 let options = HttpServerOptions {
                     // 每连接独立线程：管理操作可能阻塞（停止/启动应用），避免拖慢其他请求
                     thread_per_connection: true,
                     // 单端口 HTTPS：明文 HTTP 请求（旧书签 http://ip:端口）由连接层识别后
                     // 自动 301 到 https://同端口——不需要额外端口，也不会“连不上/协议错误”
                     https_redirect_port: if https { Some(port) } else { None },
-                    // 但本机进程间的只读小接口（`/ipdb` IP 库镜像，供 Pek.ZIP 等本机程序取数据）
-                    // 走明文不跳转：否则对方要么跟着 301 撞自签证书、要么得手工导入 CA。
-                    // 仅回环对端生效（连接层判定），外部访问仍是 301 → https。
-                    plain_allow_loopback_prefixes: vec!["/ipdb".to_string()],
+                    // 回环明文放行前缀：从星尘配置 `PlainAllowLoopbackPrefixes` 读（分号/逗号分隔）。
+                    // 默认至少含 `/ipdb`（本机 IP 库镜像，内置项不可关）；子服务要让自己的 HTTP
+                    // 「重启服务」按钮可用，在配置里加 `/RestartService;/star` 即可。
+                    plain_allow_loopback_prefixes: loopback_prefixes(
+                        &manager.config().plain_allow_loopback_prefixes,
+                    ),
                     // WebSocket（在线终端）30 秒服务端 Ping：穿透反向代理的空闲断开
                     ws: dhrust::net::ws::WsServerOptions {
                         server_ping: Some(std::time::Duration::from_secs(30)),
@@ -121,6 +123,24 @@ pub fn start(
             });
         })
         .expect("spawn http thread")
+}
+
+/// 回环明文放行前缀：按 `;` `,` 或换行拆分并去空白；`/ipdb` 为内置项（本机 IP 库镜像），始终保留。
+fn loopback_prefixes(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split([';', ',', '\n']) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    }
+    if !out.iter().any(|x| x == "/ipdb") {
+        out.insert(0, "/ipdb".to_string());
+    }
+    out
 }
 
 /// 构建路由。
