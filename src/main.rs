@@ -71,6 +71,8 @@ fn main() {
     let _ = std::hint::black_box(&PEK_RAGENT_VERSION_TAG);
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let base = util::base_dir();
+    // audit-allow: R2 —— 保留启动目录用于把 `-f` / zip 的相对参数绝为绝对（cwd 语义），
+    // 部署根本身由 util::base_dir（内部走 dhrust::io::app_base_dir，跳过影子目录）。
     let original = std::env::current_dir().unwrap_or_else(|_| base.clone());
 
     // zip 参数在切换目录前绝对化（相对路径优先按调用目录）

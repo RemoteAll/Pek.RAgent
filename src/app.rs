@@ -959,6 +959,7 @@ fn is_shadow_exe(proc_exe: &str, shadow_base: Option<&Path>, prefix: &str) -> bo
     }
     let path = std::fs::canonicalize(proc_exe).unwrap_or_else(|_| PathBuf::from(proc_exe));
     let base = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    // audit-allow: R4 —— 本文件是星尘影子目录的识别/还原实现处（不是把 shadow/ 当数据目录）。
     // shadow/{app}-{hash}/{exe}：父目录名以 "{app}-" 开头，祖父目录是 shadow 根。
     let Some(app_dir) = path.parent() else {
         return false;

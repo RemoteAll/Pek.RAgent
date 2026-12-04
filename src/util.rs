@@ -43,7 +43,9 @@ pub fn resolve(base: &Path, path: &str) -> PathBuf {
 /// （由 dhrust::logs 实现）；服务模式（无控制台）下控制台日志写不出去但不影响文件日志。
 /// Windows 下启用 UTF-8 代码页，保证中文菜单与日志正常。
 pub fn init_logging(base: &Path, use_console: bool, level: LogLevel) {
-    dhrust::logs::init_console_and_file(base.join("Log"), use_console, level);
+    // 统一走 `dhrust::logs::bridge::init`（2026-12-04 规范）：签名与 `init_console_and_file`
+    // 完全一致，额外装了 `log` 门面桥接；本仓未开 `log-bridge` feature 时行为与原来完全相同。
+    dhrust::logs::bridge::init(base.join("Log"), use_console, level);
 }
 
 /// 写信息日志。
