@@ -164,7 +164,19 @@ fn locate_program(base: &Path, work: &Path, file_name: &str) -> Option<PathBuf> 
 
 /// 部署准备：按模式解压部署包并解析出可执行文件与启动参数。
 pub fn prepare(ctx: &PrepareContext, app: &AppConfig) -> Result<Prepared, String> {
-    let work = work_dir(ctx.base, app);
+    let mut work = work_dir(ctx.base, app);
+    // **影子目录绝不做数据落点**：它只用于「运行中替换」（重启即换 hash 并删除）。
+    // 万一把工作目录配到了影子目录里，上溯回部署根再建目录，
+    // 否则配置/数据/日志会写进随时被删的目录（2026-12-04 现场）。
+    if dhrust::io::is_shadow_dir(&work) {
+        if let Some(root) = dhrust::upgrade::strip_shadow_dir(&work) {
+            util::log_format(
+                "工作目录指向影子目录（重启即换名并删除），已改用部署根：{} → {}",
+                &[&work.display().to_string(), &root.display().to_string()],
+            );
+            work = root;
+        }
+    }
     std::fs::create_dir_all(&work).map_err(|e| format!("创建工作目录失败 {}：{}", work.display(), e))?;
 
     let mode = DeployMode::parse(&app.mode_text());
@@ -173,6 +185,15 @@ pub fn prepare(ctx: &PrepareContext, app: &AppConfig) -> Result<Prepared, String
     }
     let file_name = app.file_name.trim().to_string();
     let mut args_text = app.arguments.clone().unwrap_or_default();
+    // 启动参数里如果还留着 `--base <影子目录>`，同样剔除（连同取值）：
+    // 程序会把它当成 base，配置/日志就写进影子目录了。
+    if let Some(cleaned) = drop_shadow_base_arg(&args_text) {
+        util::log_format(
+            "启动参数里的 --base 指向影子目录（重启即删），已剔除：[{}] → [{}]",
+            &[&args_text, &cleaned],
+        );
+        args_text = cleaned;
+    }
     let zip = locate_zip(ctx.base, &work, &file_name);
 
     let mut shadow: Option<PathBuf> = None;
@@ -434,6 +455,43 @@ pub fn shadow_base(work: &Path) -> PathBuf {
     let tmp = std::env::temp_dir().join("pek-ragent-shadow");
     let _ = std::fs::create_dir_all(&tmp);
     tmp
+}
+
+/// 剔除启动参数里「`--base <影子目录>`」（含 `--base=<影子目录>` 写法）。
+///
+/// **为什么**：影子目录只服务于「运行中替换」，重启即换 hash 并删除；
+/// 任何把配置/数据/日志写进去的配置都是错的。子进程拿到 `--base <影子>` 就会照做，
+/// 而且子进程的 stdout 只有 Debug 时才可见，现场根本查不出来。
+///
+/// # 返回值
+/// - `Some(新参数文本)`：确实剔除了（调用方应记日志说明原来是什么）；
+/// - `None`：没找到，或指向的不是影子目录（不改动）。
+pub fn drop_shadow_base_arg(args_text: &str) -> Option<String> {
+    let tokens = dhrust::io::split_args(args_text);
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut dropped = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if t == "--base" {
+            if let Some(v) = tokens.get(i + 1) {
+                if dhrust::io::is_shadow_dir(Path::new(v)) {
+                    dropped = true;
+                    i += 2;
+                    continue;
+                }
+            }
+        } else if let Some(v) = t.strip_prefix("--base=") {
+            if dhrust::io::is_shadow_dir(Path::new(v)) {
+                dropped = true;
+                i += 1;
+                continue;
+            }
+        }
+        out.push(t.clone());
+        i += 1;
+    }
+    dropped.then(|| out.join(" "))
 }
 
 /// 清理指定应用的历史影子目录（保留当前版本由调用方控制）。
@@ -715,6 +773,27 @@ pub fn find_exe(dir: &Path, name: &str, arguments: &mut String) -> Option<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 影子目录只服务于「运行中替换」，任何指向它的 `--base` 都必须被剔除。
+    #[test]
+    fn drop_shadow_base_arg_removes_shadow_base() {
+        // 空格写法：连同取值一起删，其余参数保留
+        assert_eq!(
+            drop_shadow_base_arg("--base /opt/app/shadow/Svc-1a2b3c4d --listen 0.0.0.0:18080")
+                .as_deref(),
+            Some("--listen 0.0.0.0:18080")
+        );
+        // 等号写法
+        assert_eq!(
+            drop_shadow_base_arg("--base=/opt/app/shadow/Svc-1a2b3c4d").as_deref(),
+            Some("")
+        );
+        // 普通目录不动（用户显式意图，尊重）
+        assert_eq!(drop_shadow_base_arg("--base /opt/app"), None);
+        // 没有 --base
+        assert_eq!(drop_shadow_base_arg("--listen 0.0.0.0:18080"), None);
+        assert_eq!(drop_shadow_base_arg(""), None);
+    }
 
     #[test]
     fn mode_parsing() {
