@@ -261,6 +261,14 @@ pub fn prepare(ctx: &PrepareContext, app: &AppConfig) -> Result<Prepared, String
         }
     }
 
+    // 影子/标准部署：确保运行文件带可执行位。
+    // Windows 打出来的包、以及用户"整个文件替换"的上传，都可能让目标文件变成 0644；
+    // 星尘复制/解压出来的副本同样是 0644 → exec 失败 → 进程秒退，连日志都来不及写
+    // （2026-12-04 现场：影子目录里跑不起来，部署目录里始终没有 Log/）。
+    if let Some(rf) = &run_file {
+        make_executable(rf);
+    }
+
     // 解析启动程序与参数
     let (program, args, final_run_file) = match run_file {
         Some(rf) => build_program(rf, &args_text),
@@ -297,6 +305,42 @@ pub fn prepare(ctx: &PrepareContext, app: &AppConfig) -> Result<Prepared, String
         task,
         mode,
     })
+}
+
+/// 确保运行文件带可执行位（Unix 下补齐 0755；其它平台无操作）。
+///
+/// **现场背景（2026-12-04）**：Windows 打出来的 tar/zip 包内程序是 0644；
+/// 运维「整个文件替换」上传到 Linux 后目标文件同样 0644；星尘复制/解压到影子目录的副本
+/// 也是 0644 → `exec` 失败 → 进程秒退，连日志目录都建不出来（部署目录里始终没有 `Log/`，
+/// 而星尘日志只显示「启动成功 PID=…」，因为 spawn 本身成功了）。
+///
+/// 这里在**启动前**统一兜底补齐，避免「装上去什么都没发生」。已带执行位时不动（不无谓 chmod）。
+fn make_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.is_file() {
+                let mut perm = meta.permissions();
+                let mode = perm.mode();
+                if mode & 0o111 == 0 {
+                    perm.set_mode(mode | 0o755);
+                    match std::fs::set_permissions(path, perm) {
+                        Ok(()) => util::log_format(
+                            "已补齐可执行位（原权限 {:o}）：{}",
+                            &[&format!("{mode:o}"), &path.display().to_string()],
+                        ),
+                        Err(e) => util::log_format(
+                            "补齐可执行位失败（该文件可能无法启动）：{}：{}",
+                            &[&path.display().to_string(), &e.to_string()],
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// 组装启动程序与参数（.dll → dotnet，.jar → java）。
