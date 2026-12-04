@@ -616,20 +616,20 @@ fn cmd_list_apps(base: &Path) -> i32 {
     0
 }
 
-/// 命令行注册子服务：`-AddService <名称> <程序路径> [工作目录] [启动参数]`。
+/// 解析 `-AddService` 之后的位置参数。
 ///
-/// 供安装脚本（如 DHDeploy Agent 的 install.sh）调用：
-/// 写入配置（启用）后，星尘在运行则立即重载并启动；否则待星尘启动时自动拉起。
-fn cmd_add_service(base: &Path, args: &[String]) -> i32 {
-    // 收集命令词之后的位置参数（对前导空串/其它前缀鲁棒）
-    let mut params: Vec<&str> = Vec::new();
+/// **命令之后的空串要保留**：第 4 个参数为空串表示「显式清空启动参数」，
+/// 否则安装脚本的 `-AddService <名> <程序> <目录> ""` 会被当成"没给参数"，
+/// `upsert_app` 便保留旧值（历史 `--base <旧目录>` 永远清不掉，2026-12-04 现场）。
+fn collect_add_service_params<'a>(args: &'a [String]) -> Vec<&'a str> {
+    let mut params: Vec<&'a str> = Vec::new();
     let mut seen_cmd = false;
     for a in args {
-        let t = a.trim();
-        if t.is_empty() {
-            continue;
-        }
         if !seen_cmd {
+            let t = a.trim();
+            if t.is_empty() {
+                continue;
+            }
             if t.trim_start_matches('-')
                 .eq_ignore_ascii_case("addservice")
                 || t.trim_start_matches('-').eq_ignore_ascii_case("add")
@@ -638,8 +638,17 @@ fn cmd_add_service(base: &Path, args: &[String]) -> i32 {
             }
             continue;
         }
-        params.push(t);
+        params.push(a.trim());
     }
+    params
+}
+
+/// 命令行注册子服务：`-AddService <名称> <程序路径> [工作目录] [启动参数]`。
+///
+/// 供安装脚本（如 DHDeploy Agent 的 install.sh）调用：
+/// 写入配置（启用）后，星尘在运行则立即重载并启动；否则待星尘启动时自动拉起。
+fn cmd_add_service(base: &Path, args: &[String]) -> i32 {
+    let params = collect_add_service_params(args);
 
     if params.len() < 2 || params[0].starts_with('-') || params[1].starts_with('-') {
         println!("用法：-AddService <名称> <程序路径> [工作目录] [启动参数]");
@@ -1372,6 +1381,35 @@ IP 库镜像（/ipdb；供本机 Pek.ZIP 等程序免凭据取数据）：
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_service_keeps_empty_last_arg() {
+        // 4 个参数，最后一个为空串 = 显式清空启动参数（必须保留，不能当"没给"）
+        let args: Vec<String> = ["-AddService", "App", "/opt/app/app", "/opt/app", ""]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let p = collect_add_service_params(&args);
+        assert_eq!(p.len(), 4, "空串参数不能被丢弃：{p:?}");
+        assert_eq!(p[0], "App");
+        assert_eq!(p[3], "");
+
+        // 只给 3 个参数：第 4 个不存在（保留旧值语义）
+        let args: Vec<String> = ["-AddService", "App", "/opt/app/app", "/opt/app"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let p = collect_add_service_params(&args);
+        assert_eq!(p.len(), 3);
+
+        // 命令词之前的空串照旧忽略
+        let args: Vec<String> = ["", "-addservice", "App", "/opt/app/app"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let p = collect_add_service_params(&args);
+        assert_eq!(p, vec!["App", "/opt/app/app"]);
+    }
 
     #[test]
     fn ensure_running_skips_other_or_missing_service() {
