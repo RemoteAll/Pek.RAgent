@@ -301,11 +301,13 @@ impl AppRuntime {
                 }
             }
 
-        let log_file = if cfg.debug || (retry && global.debug) {
-            Some(self.base.join("Log").join(format!("app-{}.log", cfg.name)))
-        } else {
-            None
-        };
+        // **始终**把子进程的 stdout/stderr 落到 `{星尘 base}/Log/app-<名称>.log`。
+        // 原先只有 `Debug=true` 才捕获，其余情况 `Stdio::null()` —— 一旦子进程
+        // 「spawn 成功但立刻退出」或「写不出自己的日志目录」，它自己打的告警会**全部丢失**，
+        // 现场只能看到星尘这条「启动成功 PID=…」，无从判断（2026-12-04 现场）。
+        // 输出量很小（启动期几行），`dhrust::sys::process::spawn` 内置 8 MiB 轮转。
+        let log_file = Some(self.base.join("Log").join(format!("app-{}.log", cfg.name)));
+        let _ = (cfg.debug, global.debug);
 
         let req = SpawnRequest {
             program: &prepared.program,
