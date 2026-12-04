@@ -166,10 +166,9 @@ fn locate_program(base: &Path, work: &Path, file_name: &str) -> Option<PathBuf> 
 pub fn prepare(ctx: &PrepareContext, app: &AppConfig) -> Result<Prepared, String> {
     let mut work = work_dir(ctx.base, app);
     // **影子目录绝不做数据落点**：它只用于「运行中替换」（重启即换 hash 并删除）。
-    // 万一把工作目录配到了影子目录里，上溯回部署根再建目录，
-    // 否则配置/数据/日志会写进随时被删的目录（2026-12-04 现场）。
-    if dhrust::io::is_shadow_dir(&work) {
-        if let Some(root) = dhrust::upgrade::strip_shadow_dir(&work) {
+    // 工作目录配到影子（或软链到影子）里一律上溯回部署根，否则配置/数据/日志会写进随时被删的目录。
+    if is_shadow_path(&work) {
+        if let Some(root) = dhrust::upgrade::strip_shadow_dir(&norm_path(&work)) {
             util::log_format(
                 "工作目录指向影子目录（重启即换名并删除），已改用部署根：{} → {}",
                 &[&work.display().to_string(), &root.display().to_string()],
@@ -184,6 +183,16 @@ pub fn prepare(ctx: &PrepareContext, app: &AppConfig) -> Result<Prepared, String
         util::log_format("重新部署应用[{}]", &[&app.name]);
     }
     let file_name = app.file_name.trim().to_string();
+    // 程序来源也不能是影子目录：那是星尘自己创建的运行副本，重启就换名删除，
+    // 拿它当 FileName 等于「每次重启都换一个程序」。
+    if file_name.contains('/') || file_name.contains('\\') {
+        if is_shadow_path(Path::new(&file_name)) {
+            return Err(format!(
+                "服务[{}]的程序路径指向影子目录：{}\n影子目录只用于运行中替换（重启即换名并删除），不能作为程序来源，请指向 <部署根>/bin 下的真实程序",
+                app.name, file_name
+            ));
+        }
+    }
     let mut args_text = app.arguments.clone().unwrap_or_default();
     // 启动参数里如果还留着 `--base <影子目录>`，同样剔除（连同取值）：
     // 程序会把它当成 base，配置/日志就写进影子目录了。
@@ -224,6 +233,7 @@ pub fn prepare(ctx: &PrepareContext, app: &AppConfig) -> Result<Prepared, String
                 }
 
                 shadow = Some(sdir.clone());
+                audit_shadow_data(&sdir);
                 run_file = find_exe(&sdir, &app.name, &mut args_text);
             } else if let Some(src) = locate_program(ctx.base, &work, &file_name) {
                 // 单文件可执行：同样走影子（复制运行副本），支持“运行中替换实际目录文件”；
@@ -258,6 +268,9 @@ pub fn prepare(ctx: &PrepareContext, app: &AppConfig) -> Result<Prepared, String
                 }
 
                 shadow = Some(sdir);
+                if let Some(p) = &shadow {
+                    audit_shadow_data(p);
+                }
                 run_file = Some(dst);
             } else {
                 util::log_format("影子模式降级为标准模式（未找到 {}）", &[&file_name]);
@@ -443,6 +456,55 @@ fn build_envs(
         }
 
     envs
+}
+
+/// 路径归一化：存在则 `canonicalize`（**穿透软链**），否则词法归一。
+///
+/// 为什么必须穿透：`WorkingDirectory=/opt/link-to-shadow` 这种软链，
+/// 只看路径文本判断不出它指向影子目录。
+fn norm_path(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| util::lexical_normalize(p))
+}
+
+/// 这个路径是不是（或最终指向）星尘影子目录。
+fn is_shadow_path(p: &Path) -> bool {
+    dhrust::io::is_shadow_dir(&norm_path(p))
+}
+
+/// 审计影子目录：出现 `Log/`、`Data/`、`*.db`、`*.log` 就说明有程序把 base 判到了影子目录。
+///
+/// **不自动删除**（可能是唯一的数据副本），只打醒目日志让运维立刻看到。
+/// 包内自带的 `Config/`、`wwwroot/` 不算（那是程序资源，不是运行时写入）。
+fn audit_shadow_data(shadow: &Path) {
+    if !has_runtime_writes(shadow) {
+        return;
+    }
+    util::log_format(
+        "警告：影子目录里出现日志/数据（说明有程序把 base 判到了影子目录，重启即丢）：{}。请把该服务的工作目录设为 <部署根>/<服务>",
+        &[&shadow.display().to_string()],
+    );
+}
+
+/// 影子目录里是否有「运行时写入」的痕迹（判定逻辑与测试共用）。
+fn has_runtime_writes(shadow: &Path) -> bool {
+    for sub in ["Log", "Data"] {
+        if shadow.join(sub).exists() {
+            return true;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(shadow) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".db")
+                || name.ends_with(".db-wal")
+                || name.ends_with(".log")
+                || name.ends_with(".sqlite")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 影子目录基础路径：`{工作目录}/../shadow`；无权限时退到系统临时目录。
@@ -790,9 +852,40 @@ mod tests {
         );
         // 普通目录不动（用户显式意图，尊重）
         assert_eq!(drop_shadow_base_arg("--base /opt/app"), None);
+        // 相对路径也能识别（canonicalize 失败时按词法归一）
+        assert_eq!(
+            drop_shadow_base_arg("--base ../shadow/Svc-1a2b3c4d").as_deref(),
+            Some("")
+        );
         // 没有 --base
         assert_eq!(drop_shadow_base_arg("--listen 0.0.0.0:18080"), None);
         assert_eq!(drop_shadow_base_arg(""), None);
+    }
+
+    /// 影子目录里出现 Log/Data/*.db/*.log 必须被审计发现（包内自带的 Config/wwwroot 不算）。
+    #[test]
+    fn audit_shadow_detects_runtime_writes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ragent-audit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(tmp.join("Config")).unwrap();
+        std::fs::create_dir_all(tmp.join("wwwroot")).unwrap();
+        // 只有资源目录：不应报（这里无法断言日志内容，改为断言判定函数本身）
+        assert!(!has_runtime_writes(&tmp));
+
+        std::fs::create_dir_all(tmp.join("Log")).unwrap();
+        assert!(has_runtime_writes(&tmp));
+
+        std::fs::remove_dir_all(tmp.join("Log")).unwrap();
+        std::fs::write(tmp.join("app.db"), b"x").unwrap();
+        assert!(has_runtime_writes(&tmp));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
