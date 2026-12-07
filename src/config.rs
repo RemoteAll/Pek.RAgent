@@ -277,7 +277,8 @@ pub struct AppConfig {
     pub health_check: Option<String>,
     /// 覆盖文件。部署包内需拷贝覆盖到工作目录的文件或子目录，`;` 分隔，支持 `*` 模糊匹配
     pub overwrite: Option<String>,
-    /// 调试输出。输出重定向到 `Log/app-{Name}.log`
+    /// 调试输出。子进程 stdout/stderr 重定向到 `{工作目录}/Log/app-{Name}.log`
+    /// （工作目录不可写时才回退到星尘 `Log/app-{Name}.log`；2026-12-07 起不再默认堆在星尘目录）
     pub debug: bool,
 }
 

@@ -301,12 +301,30 @@ impl AppRuntime {
                 }
             }
 
-        // **始终**把子进程的 stdout/stderr 落到 `{星尘 base}/Log/app-<名称>.log`。
+        // **始终**把子进程的 stdout/stderr 落到该子服务自己的
+        // `{工作目录}/Log/app-<名称>.log`。
         // 原先只有 `Debug=true` 才捕获，其余情况 `Stdio::null()` —— 一旦子进程
         // 「spawn 成功但立刻退出」或「写不出自己的日志目录」，它自己打的告警会**全部丢失**，
         // 现场只能看到星尘这条「启动成功 PID=…」，无从判断（2026-12-04 现场）。
+        //
+        // 2026-12-07 调整落点：原来写 `{星尘 base}/Log`，等于把**所有子服务**的输出都堆进
+        // 星尘自己的目录，长期越滚越大，且与子服务自己写的 `Log/日期.log` 分处两地
+        // （用户口径：「日志不该进 RAgent 目录中，要不然那个目录的日志会变得越来越大。
+        // 再怎么样都得是进自己规范的默认项目目录下 Log 目录」）。
+        // 工作目录不可用（尚未创建 / 无写权限，如只读挂载或影子目录被清理）时**回退**到
+        // 星尘 Log —— 有日志总比丢日志好，回退时星尘日志里仍能看到输出去哪儿了。
         // 输出量很小（启动期几行），`dhrust::sys::process::spawn` 内置 8 MiB 轮转。
-        let log_file = Some(self.base.join("Log").join(format!("app-{}.log", cfg.name)));
+        let (log_dir, fell_back) = console_log_dir(&self.base, &prepared.work_dir);
+        if fell_back {
+            util::log_format(
+                "应用[{}] 工作目录 Log 不可用（{}），子进程输出回退到星尘 Log",
+                &[
+                    &self.name,
+                    &prepared.work_dir.join("Log").display().to_string(),
+                ],
+            );
+        }
+        let log_file = Some(log_dir.join(format!("app-{}.log", cfg.name)));
         let _ = (cfg.debug, global.debug);
 
         let req = SpawnRequest {
@@ -1261,9 +1279,48 @@ fn systemd_unit_from_cgroup(text: &str) -> Option<String> {
     None
 }
 
+/// 子进程 stdout/stderr 的落点目录。
+///
+/// 优先子服务**自己**的 `{工作目录}/Log`：与部署规范 `<root>/{bin,Config,Log,Data,wwwroot}`
+/// 一致，也和子服务自己写的 `Log/日期.log` 同处一地；建不出来（只读挂载 / 无权限 /
+/// 目录尚未创建且无法创建）才回退到星尘 `Log`。返回 `(目录, 是否回退)`。
+fn console_log_dir(base: &Path, work_dir: &Path) -> (PathBuf, bool) {
+    let own = work_dir.join("Log");
+    if std::fs::create_dir_all(&own).is_ok() {
+        return (own, false);
+    }
+    let fallback = base.join("Log");
+    let _ = std::fs::create_dir_all(&fallback);
+    (fallback, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 子进程输出必须落在该子服务自己的 `{工作目录}/Log`，而不是星尘 Log。
+    #[test]
+    fn console_log_dir_prefers_own_work_dir() {
+        let base = temp_dir("logdir-base");
+        let wd = base.join("node1");
+        std::fs::create_dir_all(&wd).unwrap();
+        let (dir, fell_back) = console_log_dir(&base.join("star"), &wd);
+        assert!(!fell_back, "工作目录可写时必须用子服务自己的 Log");
+        assert_eq!(dir, wd.join("Log"));
+        assert!(dir.is_dir(), "Log 目录应被自动创建");
+    }
+
+    /// 工作目录不可用时回退到星尘 Log，且回退标识为 true（调用方据此打日志）。
+    #[test]
+    fn console_log_dir_falls_back_when_work_dir_unusable() {
+        let base = temp_dir("logdir-fallback");
+        // 用一个「文件」当工作目录 → 其下不可能建出 Log 子目录
+        let blocker = base.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let (dir, fell_back) = console_log_dir(&base.join("star"), &blocker);
+        assert!(fell_back, "工作目录 unusable 时必须回退");
+        assert_eq!(dir, base.join("star").join("Log"));
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
