@@ -177,8 +177,22 @@ pub trait StoreFetcher {
 /// 生产下载器：`dhrust::net::http_client`（支持 https；跟随至多 4 次重定向）。
 pub struct HttpFetcher;
 
+/// 小文件（清单 / 签名）整体超时。
+const SMALL_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 大文件（增量补丁 / 完整升级包）整体超时。
+///
+/// 注意这是**整体**超时（连接 + 传输合计，见 `dhrust::net::http_client` 的 `tokio::time::timeout`）：
+/// 19 MB 的包要在 30s 内下完需 ≥0.65 MB/s，国内链路或首包慢时必然超时。
+/// 2026-12-08 实测日志就是补丁与完整包「双超时」（「请求超时（30s）」）→ 自动升级永远失败。
+/// 放宽到 10 分钟（≈32 KB/s 也能下完 19 MB）。
+pub const BIG_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// 阻塞下载（**运行时内安全**：库内独立线程 + join，见 `blocking_request_offthread`）。
-fn fetch_blocking(url: &str) -> Result<dhrust::net::http_client::HttpResponse, String> {
+fn fetch_blocking_with(
+    url: &str,
+    timeout: std::time::Duration,
+) -> Result<dhrust::net::http_client::HttpResponse, String> {
     let ua = util::user_agent();
     dhrust::net::http_client::blocking_request_offthread(
         "GET",
@@ -186,45 +200,74 @@ fn fetch_blocking(url: &str) -> Result<dhrust::net::http_client::HttpResponse, S
         &[("User-Agent", ua.as_str())],
         None,
         Vec::new(),
-        std::time::Duration::from_secs(30),
+        timeout,
     )
-    .map_err(|e| format!("下载失败：{}", e.0))
+    .map_err(|e| {
+        if e.0.contains("超时") {
+            format!(
+                "下载失败：{}（整体超时 {}s，含连接与传输；{}）",
+                e.0,
+                timeout.as_secs(),
+                if timeout >= BIG_FETCH_TIMEOUT {
+                    "大文件超时多为带宽不足/代理异常"
+                } else {
+                    "小文件超时多为网络不通"
+                }
+            )
+        } else {
+            format!("下载失败：{}", e.0)
+        }
+    })
+}
+
+/// 下载（跟随至多 4 次重定向）；`timeout` 为整体超时。
+fn fetch_bytes(url: &str, max: usize, timeout: std::time::Duration) -> Result<Vec<u8>, String> {
+    let mut current = url.trim().to_string();
+    for _ in 0..5 {
+        if !is_allowed_url(&current) {
+            return Err(format!("仅允许 https 地址（127.0.0.1 例外）：{current}"));
+        }
+        let resp = fetch_blocking_with(&current, timeout)?;
+        if (300..400).contains(&resp.status) {
+            // 跟随重定向（只接受绝对 https / 回环 http 地址）
+            let loc = resp
+                .header("location")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("重定向缺少 Location（HTTP {}）", resp.status))?;
+            if !is_allowed_url(loc) {
+                return Err("重定向目标不是允许的 https 地址".to_string());
+            }
+            current = loc.to_string();
+            continue;
+        }
+        if !resp.is_success() {
+            return Err(format!("下载失败：HTTP {}", resp.status));
+        }
+        if resp.body.len() > max {
+            return Err(format!(
+                "内容超出大小上限（{} > {} 字节）",
+                resp.body.len(),
+                max
+            ));
+        }
+        return Ok(resp.body);
+    }
+    Err("重定向次数过多".to_string())
 }
 
 impl StoreFetcher for HttpFetcher {
     fn get(&self, url: &str, max: usize) -> Result<Vec<u8>, String> {
-        let mut current = url.trim().to_string();
-        for _ in 0..5 {
-            if !is_allowed_url(&current) {
-                return Err(format!("仅允许 https 地址（127.0.0.1 例外）：{current}"));
-            }
-            let resp = fetch_blocking(&current)?;
-            if (300..400).contains(&resp.status) {
-                // 跟随重定向（只接受绝对 https / 回环 http 地址）
-                let loc = resp
-                    .header("location")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("重定向缺少 Location（HTTP {}）", resp.status))?;
-                if !is_allowed_url(loc) {
-                    return Err("重定向目标不是允许的 https 地址".to_string());
-                }
-                current = loc.to_string();
-                continue;
-            }
-            if !resp.is_success() {
-                return Err(format!("下载失败：HTTP {}", resp.status));
-            }
-            if resp.body.len() > max {
-                return Err(format!(
-                    "内容超出大小上限（{} > {} 字节）",
-                    resp.body.len(),
-                    max
-                ));
-            }
-            return Ok(resp.body);
-        }
-        Err("重定向次数过多".to_string())
+        fetch_bytes(url, max, SMALL_FETCH_TIMEOUT)
+    }
+}
+
+/// 大文件下载器（增量补丁 / 完整升级包）：超时放宽到 [`BIG_FETCH_TIMEOUT`]。
+pub struct BigHttpFetcher;
+
+impl StoreFetcher for BigHttpFetcher {
+    fn get(&self, url: &str, max: usize) -> Result<Vec<u8>, String> {
+        fetch_bytes(url, max, BIG_FETCH_TIMEOUT)
     }
 }
 

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AgentConfig;
-use crate::plugins::{HttpFetcher, StoreFetcher};
+use crate::plugins::{BigHttpFetcher, HttpFetcher, StoreFetcher};
 use crate::util;
 
 /// catalog 体积上限（1MB）。
@@ -199,7 +199,10 @@ pub fn check_once(cfg: &AgentConfig) -> Result<CheckOutcome, String> {
         return Err("未配置自动升级源".to_string());
     }
     let pubkey = cfg.plugin_store_pubkey.trim();
+    // 清单/签名是小文件（30s 足够）；补丁与完整包十几 MB，用放宽到 10 分钟的大文件下载器
+    // （否则国内链路下必然「请求超时（30s）」，自动升级永远失败 —— 2026-12-08 实测）
     let fetch = HttpFetcher;
+    let big = BigHttpFetcher;
 
     // 1) catalog（配置了公钥则强制验签；留空仅依赖 HTTPS + SHA-256，与插件源同级安全）
     let bytes = fetch.get(url, MAX_CATALOG_SIZE)?;
@@ -308,7 +311,7 @@ pub fn check_once(cfg: &AgentConfig) -> Result<CheckOutcome, String> {
             }
             let purl = p.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let psha = p.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
-            match try_patch(&fetch, purl, psha, &local, &target_sha, &staged, &version) {
+            match try_patch(&big, purl, psha, &local, &target_sha, &staged, &version) {
                 Ok(size) => {
                     return Ok(CheckOutcome {
                         staged: true,
@@ -336,7 +339,7 @@ pub fn check_once(cfg: &AgentConfig) -> Result<CheckOutcome, String> {
     if full_url.is_empty() {
         return Err("发行源条目缺少下载地址".to_string());
     }
-    let data = fetch.get(full_url, MAX_PACKAGE_SIZE)?;
+    let data = big.get(full_url, MAX_PACKAGE_SIZE)?;
     let sha = dhrust::sign::sha256_hex(&data);
     if !target_sha.is_empty() && !sha.eq_ignore_ascii_case(&target_sha) {
         return Err(format!(
@@ -360,8 +363,8 @@ pub fn check_once(cfg: &AgentConfig) -> Result<CheckOutcome, String> {
 }
 
 /// 尝试补丁路径：下载 → 校验 → 以本机二进制为字典还原 → 校验目标 → 写待应用文件。
-fn try_patch(
-    fetch: &HttpFetcher,
+fn try_patch<F: StoreFetcher>(
+    fetch: &F,
     url: &str,
     expect_sha: &str,
     local: &[u8],
