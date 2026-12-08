@@ -90,19 +90,21 @@ pub fn target() -> String {
 }
 
 /// 对端是否回环（`127.0.0.1:x` / `[::1]:x` / 裸 `::1`）。
+///
+/// 端口剥离与回环判定统一走 `dhrust::net::panel_auth`（含 `127.0.0.0/8` 与 IPv4-mapped
+/// 形式；各项目不得自己再写一套回环/XFF 解析）。裸 IPv6（无端口、无方括号）不是
+/// `SocketAddr` 的显示形式，但仍按地址本身处理，避免误判。
 fn is_loopback(remote: Option<&str>) -> bool {
     let Some(addr) = remote else {
         return false;
     };
-    let host = if let Some(rest) = addr.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else if addr.matches(':').count() > 1 {
-        // 裸 IPv6（无端口），如 `::1`
-        addr
+    let bare_v6 = !addr.starts_with('[') && addr.matches(':').count() > 1;
+    let host = if bare_v6 {
+        addr.to_string()
     } else {
-        addr.split(':').next().unwrap_or(addr)
+        dhrust::net::panel_auth::ip_of(Some(addr))
     };
-    host == "127.0.0.1" || host == "::1"
+    dhrust::net::panel_auth::is_loopback(&host)
 }
 
 /// 缓存文件名白名单：不含路径分隔符、不以点开头、不含 `..`。

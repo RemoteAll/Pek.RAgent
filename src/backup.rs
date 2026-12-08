@@ -15,35 +15,23 @@ use std::path::{Path, PathBuf};
 /// 同一应用保留的备份份数（更早的自动删除）。
 pub const BACKUP_KEEP: usize = 5;
 
-/// 排除的目录名（任一层命中即整棵跳过，大小写不敏感）。
+/// 备份过滤规则：C# `CompressWithFilter` 基准口径（`dhrust::zip::BackupFilter::default`）
+/// + Agent 侧两条追加规则。
 ///
-/// 与 C# `DeployService.CompressWithFilter` 的 `excludeDirs` 对齐：
-/// `Log / Logs / Temp / Cache / .git / .vs / obj / node_modules / Uploads`。
-/// （C# 另列了 `wwwroot\Uploads`，这里按「目录名 = uploads」匹配，任意层级都已覆盖。）
-const SKIP_DIRS: &[&str] = &[
-    "log", "logs", "temp", "tmp", "cache", ".git", ".vs", "obj", "node_modules", "uploads",
-];
-
-/// 排除的扩展名（大小写不敏感）。
-///
-/// **故意不跳过 `.zip`**（C# 也不跳）：业务资源包常是 zip，跳过会让备份不完整。
-/// 备份文件本身落在 Agent 数据目录，不会自我包含。
-const SKIP_EXTS: &[&str] = &[
-    ".log", ".tmp", ".temp", ".cache", ".bak", ".old", ".db-wal", ".db-shm", ".db-journal",
-];
-
-/// 排除的相对路径（小写、正斜杠）——命中即整个目录/文件及其子路径全部跳过。
-///
-/// - `data/log.db`：C# 的 `Data/Log.db`（系统日志库，运行中持续写入，备份它等于拷一个活动库）；
-/// - `bin/debug`、`bin/release`：C# `excludeDirs` 的 `bin\\Debug` / `bin\\Release`。
+/// 追加项（相对 C# 基线）：
+/// - 目录名 `tmp`（小写临时目录的常见别名，与 `Temp` 同义）；
+/// - 路径 `bin/debug`、`bin/release`：C# `excludeDirs` 的 `bin\\Debug` / `bin\\Release`。
 ///   注意是**按路径**而不是把整个 `bin` 整棵跳过，避免误伤某些项目自己的 `bin` 资源目录。
-const SKIP_PATHS: &[&str] = &["data/log.db", "bin/debug", "bin/release"];
-
-/// 单文件上限：超过就跳过（C# 同为 100MB）。
 ///
-/// 备份是「出事了能回滚」用，不是灾难备份：一个 2GB 的数据文件会把备份拖成分钟级，
-/// 还容易被误认为卡死；真要完整备份应该停服务后单独做。
-const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
+/// `strict = true`：读/写失败即中止（部署前备份宁可不部署，也不要无备份覆盖）。
+fn backup_filter() -> dhrust::zip::BackupFilter {
+    let mut f = dhrust::zip::BackupFilter::new();
+    f.add_dir_name("tmp");
+    f.add_path("bin/debug");
+    f.add_path("bin/release");
+    f.strict = true;
+    f
+}
 
 /// 备份结果。
 #[derive(Clone, Debug)]
@@ -110,138 +98,33 @@ pub fn backup_target(
         .unwrap_or(0);
     let file = dir.join(format!(".backup-{stamp}.zip"));
 
-    let f = fs::File::create(&file)
-        .map_err(|e| format!("创建备份文件失败（{}）：{e}", file.display()))?;
-    let mut z = zip::ZipWriter::new(f);
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .large_file(false);
-
-    let mut files = 0usize;
-    let mut skipped = 0usize;
-    let walked = walk(target, target, &mut z, opts, &mut files, &mut skipped);
-    if let Err(e) = walked {
-        let _ = z.finish();
-        let _ = fs::remove_file(&file);
-        return Err(format!("备份失败（{}）：{e}", target.display()));
-    }
-    if let Err(e) = z.finish() {
-        let _ = fs::remove_file(&file);
-        return Err(format!("写出备份失败（{}）：{e}", file.display()));
-    }
-    if files == 0 {
+    // 打包实现已下沉 `dhrust::zip::pack_directory_filtered_to_file`（2026-12-08，
+    // 与 DHDeploy.Agent.Rust 共用同一份过滤口径与裁剪逻辑）。
+    let stats = match dhrust::zip::pack_directory_filtered_to_file(
+        target,
+        &backup_filter(),
+        false,
+        &file,
+        None,
+    ) {
+        Ok(st) => st,
+        Err(e) => {
+            let _ = fs::remove_file(&file);
+            return Err(format!("备份失败（{}）：{e}", target.display()));
+        }
+    };
+    if stats.files == 0 {
         // 目录里只有日志/缓存之类的可跳过内容：不留下空备份
         let _ = fs::remove_file(&file);
         return Ok(None);
     }
-    let pruned = cleanup_old_backups(&dir);
+    let pruned = dhrust::zip::prune_keep_newest(&dir, ".backup-", ".zip", BACKUP_KEEP);
     Ok(Some(Backup {
         file,
-        files,
-        skipped,
+        files: stats.files,
+        skipped: stats.skipped,
         pruned,
     }))
-}
-
-/// 清理历史备份，只保留最近 [`BACKUP_KEEP`] 份。
-fn cleanup_old_backups(dir: &Path) -> usize {
-    const PREFIX: &str = ".backup-";
-    let mut found: Vec<(u64, PathBuf)> = Vec::new();
-    let Ok(rd) = fs::read_dir(dir) else {
-        return 0;
-    };
-    for e in rd.filter_map(|x| x.ok()) {
-        let p = e.path();
-        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !fname.starts_with(PREFIX) || !fname.ends_with(".zip") {
-            continue;
-        }
-        // 时间戳是 epoch 秒：按数值排序即可（比字符串排序稳）
-        let ts: u64 = fname[PREFIX.len()..]
-            .trim_end_matches(".zip")
-            .parse()
-            .unwrap_or(0);
-        found.push((ts, p));
-    }
-    if found.len() <= BACKUP_KEEP {
-        return 0;
-    }
-    found.sort_by(|a, b| b.0.cmp(&a.0)); // 新的在前
-    let mut pruned = 0usize;
-    for (_, p) in found.into_iter().skip(BACKUP_KEEP) {
-        if fs::remove_file(&p).is_ok() {
-            pruned += 1;
-        }
-    }
-    pruned
-}
-
-/// 递归写 zip，按排除规则跳过。
-fn walk(
-    root: &Path,
-    dir: &Path,
-    z: &mut zip::ZipWriter<fs::File>,
-    opts: zip::write::SimpleFileOptions,
-    files: &mut usize,
-    skipped: &mut usize,
-) -> Result<(), String> {
-    let rd = fs::read_dir(dir).map_err(|e| format!("读取目录失败（{}）：{e}", dir.display()))?;
-    let mut entries: Vec<PathBuf> = rd.filter_map(|x| x.ok().map(|x| x.path())).collect();
-    entries.sort();
-    for path in entries {
-        let fname = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if fname.is_empty() {
-            continue;
-        }
-        let lower_name = fname.to_ascii_lowercase();
-        let rel = path
-            .strip_prefix(root)
-            .map_err(|_| format!("路径越界：{}", path.display()))?;
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let rel_lower = rel_str.to_ascii_lowercase();
-
-        if SKIP_PATHS.iter().any(|p| rel_lower == *p || rel_lower.starts_with(&format!("{p}/"))) {
-            *skipped += 1;
-            continue;
-        }
-        if path.is_dir() {
-            if SKIP_DIRS.contains(&lower_name.as_str()) {
-                *skipped += 1;
-                continue;
-            }
-            walk(root, &path, z, opts, files, skipped)?;
-            continue;
-        }
-        let ext = path
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
-            .unwrap_or_default();
-        if !ext.is_empty() && SKIP_EXTS.contains(&ext.as_str()) {
-            *skipped += 1;
-            continue;
-        }
-        let size = path.metadata().map(|m| m.len()).unwrap_or(0);
-        if size > MAX_FILE_SIZE {
-            // 与 C# 同口径：超大单文件不进备份（备份要能在分钟级完成，否则等同于卡死）
-            *skipped += 1;
-            continue;
-        }
-        z.start_file(rel_str.as_str(), opts.unix_permissions(0o644))
-            .map_err(|e| format!("写备份条目失败（{rel_str}）：{e}"))?;
-        {
-            // 流式写入：不把整个文件读进内存（活动数据库/大资源包也不会撑爆内存）
-            let mut f = fs::File::open(&path)
-                .map_err(|e| format!("打开文件失败（{}）：{e}", path.display()))?;
-            std::io::copy(&mut f, z)
-                .map_err(|e| format!("写备份内容失败（{rel_str}）：{e}"))?;
-        }
-        *files += 1;    }
-    Ok(())
 }
 
 /// 备份文件名里的应用名归一化（去掉路径分隔符等危险字符）。

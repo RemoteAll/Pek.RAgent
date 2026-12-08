@@ -889,19 +889,11 @@ fn read_head(path: &Path, n: usize) -> Result<Vec<u8>, std::io::Error> {
 ///
 /// 语义：这类文件**线上已存在时保留线上版本**（不覆盖）——新部署时目标目录为空，
 /// 自然照常写入；升级/覆盖时不会把线上配置冲掉。
+///
+/// 实现已下沉 `dhrust::upgrade::is_protected_deploy_path`（2026-12-08，
+/// 与 DHDeploy.Agent.Rust 共用同一份规则）。
 pub fn is_protected_path(relative: &str) -> bool {
-    let rel = relative.replace('\\', "/");
-    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.is_empty() {
-        return false;
-    }
-    for s in &segs[..segs.len() - 1] {
-        if s.eq_ignore_ascii_case("data") || s.eq_ignore_ascii_case("settings") {
-            return true;
-        }
-    }
-    segs.iter()
-        .any(|s| s.to_ascii_lowercase().contains("appsettings"))
+    dhrust::upgrade::is_protected_deploy_path(relative)
 }
 
 /// 复制统计。
