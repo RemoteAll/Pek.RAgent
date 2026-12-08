@@ -199,10 +199,8 @@ pub fn check_once(cfg: &AgentConfig) -> Result<CheckOutcome, String> {
         return Err("未配置自动升级源".to_string());
     }
     let pubkey = cfg.plugin_store_pubkey.trim();
-    // 清单/签名是小文件（30s 足够）；补丁与完整包十几 MB，用放宽到 10 分钟的大文件下载器
-    // （否则国内链路下必然「请求超时（30s）」，自动升级永远失败 —— 2026-12-08 实测）
+    // 清单/签名是小文件（30s 足够）；补丁与完整包走 download_resume（.part + Range 断点续传）
     let fetch = HttpFetcher;
-    let big = BigHttpFetcher;
 
     // 1) catalog（配置了公钥则强制验签；留空仅依赖 HTTPS + SHA-256，与插件源同级安全）
     let bytes = fetch.get(url, MAX_CATALOG_SIZE)?;
@@ -311,7 +309,7 @@ pub fn check_once(cfg: &AgentConfig) -> Result<CheckOutcome, String> {
             }
             let purl = p.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let psha = p.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
-            match try_patch(&big, purl, psha, &local, &target_sha, &staged, &version) {
+            match try_patch(purl, psha, &local, &target_sha, &staged, &version) {
                 Ok(size) => {
                     return Ok(CheckOutcome {
                         staged: true,
@@ -339,7 +337,7 @@ pub fn check_once(cfg: &AgentConfig) -> Result<CheckOutcome, String> {
     if full_url.is_empty() {
         return Err("发行源条目缺少下载地址".to_string());
     }
-    let data = big.get(full_url, MAX_PACKAGE_SIZE)?;
+    let data = download_resume(full_url, MAX_PACKAGE_SIZE, &staged)?;
     let sha = dhrust::sign::sha256_hex(&data);
     if !target_sha.is_empty() && !sha.eq_ignore_ascii_case(&target_sha) {
         return Err(format!(
@@ -362,9 +360,8 @@ pub fn check_once(cfg: &AgentConfig) -> Result<CheckOutcome, String> {
     })
 }
 
-/// 尝试补丁路径：下载 → 校验 → 以本机二进制为字典还原 → 校验目标 → 写待应用文件。
-fn try_patch<F: StoreFetcher>(
-    fetch: &F,
+/// 尝试补丁路径：下载（可续传）→ 校验 → 以本机二进制为字典还原 → 校验目标 → 写待应用文件。
+fn try_patch(
     url: &str,
     expect_sha: &str,
     local: &[u8],
@@ -375,7 +372,11 @@ fn try_patch<F: StoreFetcher>(
     if url.is_empty() {
         return Err("补丁地址为空".to_string());
     }
-    let patch = fetch.get(url, MAX_PATCH_SIZE)?;
+    let patch = download_resume(
+        url,
+        MAX_PATCH_SIZE,
+        &PathBuf::from(format!("{}.patch", staged.display())),
+    )?;
     let sha = dhrust::sign::sha256_hex(&patch);
     if !expect_sha.is_empty() && !sha.eq_ignore_ascii_case(expect_sha) {
         return Err("补丁 SHA-256 不匹配".to_string());
@@ -395,6 +396,128 @@ fn try_patch<F: StoreFetcher>(
 /// 可执行魔数（ELF / PE）。
 fn is_executable(data: &[u8]) -> bool {
     data.starts_with(b"\x7FELF") || (data.len() > 2 && &data[..2] == b"MZ")
+}
+
+/// 单次 Range 请求的超时（每下满这么久就换一次请求，已下字节保留）。
+const RESUME_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+/// 连续多少次无进展就放弃（完全停滞 → 不再白等）。
+const RESUME_STALL_RETRIES: u32 = 3;
+/// 单轮下载的总时长上限（30 分钟；≈11 KB/s 也能下完 20 MB）。
+const RESUME_TOTAL_DEADLINE: Duration = Duration::from_secs(1800);
+
+/// 已写字节数（文件不存在 = 0）。
+fn part_len(part: &Path) -> u64 {
+    std::fs::metadata(part).map(|m| m.len()).unwrap_or(0)
+}
+
+/// 取远端总大小：`Range: bytes=0-0` → 206 + `Content-Range: bytes 0-0/TOTAL`。
+///
+/// 返回 `None` 表示服务器不支持 Range（回退整体下载）。
+fn remote_total(url: &str, ua: &str) -> Option<u64> {
+    let opts = dhrust::net::http_client::HttpClientOptions {
+        timeout: Duration::from_secs(30),
+        ..Default::default()
+    };
+    let resp = dhrust::net::http_client::blocking_request_offthread_with(
+        "GET",
+        url,
+        &[("User-Agent", ua), ("Range", "bytes=0-0")],
+        None,
+        Vec::new(),
+        opts,
+    )
+    .ok()?;
+    if resp.status != 206 {
+        return None;
+    }
+    let cr = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))
+        .map(|(_, v)| v.clone())?;
+    let total = cr.rsplit('/').next()?.trim().parse::<u64>().ok()?;
+    (total > 0).then_some(total)
+}
+
+/// 大文件下载（**断点续传**）：写 `<dest>.part`，按 `Range` 分段续传。
+///
+/// 为什么要它：完整包 20 MB 左右，境内/境外链路经常“下到一半断掉”或整体超时，
+/// 一次性下载失败就得从 0 开始（旧实现 30s 整体超时几乎必败）。这里：
+/// - 单次请求只看 `RESUME_CHUNK_TIMEOUT`，超时就带着新的 offset 再发一次（已下字节保留）；
+/// - 只要还有速度就能续到底；连续 `RESUME_STALL_RETRIES` 次无进展才放弃（半成品**保留**，下轮继续）；
+/// - 服务器不支持 Range → 删半成品，退回一次整体下载（`BigHttpFetcher`，600s）。
+fn download_resume(url: &str, max: usize, dest: &Path) -> Result<Vec<u8>, String> {
+    let part = PathBuf::from(format!("{}.part", dest.display()));
+    let ua = util::user_agent();
+
+    let Some(total) = remote_total(url, &ua) else {
+        // 不支持 Range：整体下载（超时放宽到 10 分钟）
+        return BigHttpFetcher.get(url, max);
+    };
+    if total > max as u64 {
+        return Err(format!("包体积超出上限（{total} > {max} 字节）"));
+    }
+
+    let started = Instant::now();
+    let mut stall = 0u32;
+    loop {
+        let offset = part_len(&part);
+        if offset >= total {
+            break;
+        }
+        if started.elapsed() > RESUME_TOTAL_DEADLINE {
+            return Err(format!(
+                "下载超时（总时长 {} 分钟，已下 {offset}/{total} 字节，已保留可续传）",
+                RESUME_TOTAL_DEADLINE.as_secs() / 60
+            ));
+        }
+        let opts = dhrust::net::http_client::HttpClientOptions {
+            timeout: RESUME_CHUNK_TIMEOUT,
+            ..Default::default()
+        };
+        let res = dhrust::net::http_client::blocking_download_to_file_at(
+            url,
+            &[("User-Agent", ua.as_str())],
+            &opts,
+            &part,
+            offset,
+        );
+        let now = part_len(&part);
+        if now > offset {
+            stall = 0;
+            if let Err(e) = res {
+                util::log_format(
+                    "自动升级：下载中断，已保留 {now} 字节，从断点继续（{}）",
+                    &[&format!("{now}/{total}"), &e.0],
+                );
+            }
+            continue;
+        }
+        // 无进展：服务器不支持 Range 时直接回退，否则累计停滞次数
+        if let Err(e) = &res {
+            if e.0.contains("Range") {
+                let _ = std::fs::remove_file(&part);
+                return BigHttpFetcher.get(url, max);
+            }
+        }
+        stall += 1;
+        if stall >= RESUME_STALL_RETRIES {
+            let why = res.err().map(|e| e.0).unwrap_or_else(|| "无数据返回".to_string());
+            return Err(format!(
+                "下载失败（连续 {stall} 次无进展，已下 {now}/{total} 字节，已保留可续传）：{why}"
+            ));
+        }
+    }
+
+    let data = std::fs::read(&part).map_err(|e| format!("读取已下载文件失败：{e}"))?;
+    if data.len() as u64 != total {
+        return Err(format!(
+            "下载长度异常（{}/{total} 字节），已保留可续传",
+            data.len()
+        ));
+    }
+    let _ = std::fs::remove_file(&part);
+    Ok(data)
 }
 
 /// 待应用文件旁的元数据路径（`{exe}.new` → `{exe}.new.meta`）。
