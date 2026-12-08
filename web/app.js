@@ -1703,6 +1703,8 @@ function showAppInstallForm(){
   <input type="text" id="ai-dir" placeholder="例：/www/wwwroot/app 或 D:\\apps\\app" oninput="aiDirChanged()">
   <div class="text-muted" style="font-size:11px;margin-top:4px">星尘不在该目录内复制文件，直接以它作为工作目录运行；须包含可执行文件（支持多层子目录）。</div></div>
  <div class="form-group"><label>服务名称</label><input type="text" id="ai-name" placeholder="留空自动取主程序名"></div>
+ <div class="form-group"><label>主程序文件（可选）</label><input type="text" id="ai-program" placeholder="如 bin/app.dll、app.py；留空自动识别">
+  <div class="text-muted" style="font-size:11px;margin-top:4px">目录里有多个入口时用它指定（相对目录路径）。支持 .exe / .dll（dotnet）/ .jar（java）/ .py / .js / .php / .sh / .bat / .cmd / .ps1。</div></div>
  <div class="form-group"><label class="toggle"><input type="checkbox" id="ai-autostart" checked><span class="track"><span class="thumb"></span></span></label><div style="font-size:12px;color:var(--text-tertiary)">安装后立即启动（已运行的同名服务会重启）</div></div>
  <div class="text-muted" style="font-size:11px" id="ai-hint">固定影子模式运行：主程序副本在 <code>{目录}/../shadow/</code> 下跑，源文件不被占用，覆盖源程序即自动升级；配置/数据/日志仍在原目录。名称同时用作主程序探测名（目录里有多个可执行文件时填对名称可避免选错）。</div>`;
  showModal('从目录安装子服务',html,'安装',()=>appInstall());
@@ -1716,9 +1718,10 @@ async function appInstall(){
  const dir=($('ai-dir')?.value||'').trim();
  if(!dir){showToast('请填写程序目录','error');return}
  const name=($('ai-name')?.value||'').trim();
+ const program=($('ai-program')?.value||'').trim();
  const autoStart=!!($('ai-autostart')?.checked);
  try{
-  const j=await api('/star/appInstall',{method:'POST',body:JSON.stringify({dir,name,autoStart})});
+  const j=await api('/star/appInstall',{method:'POST',body:JSON.stringify({dir,name,program,autoStart})});
   if(j.code!==0){showToast(j.message||'安装失败','error');return}
   showToast(j.message||'安装完成','success');loadServices();
  }catch(e){showToast('安装失败：网络错误','error')}

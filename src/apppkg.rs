@@ -587,13 +587,16 @@ fn deploy_staged(
 ///
 /// - `dir`：程序所在目录（绝对路径；相对路径由调用方按基础目录解析）；
 /// - `name_hint`：服务名提示，留空取主程序名；同时作为主程序探测名（目录里有多个可执行文件时用它点名）；
+/// - `program_hint`：主程序文件（相对 `dir` 的路径，如 `bin/app.dll`）；留空自动识别；
 /// - `auto_start`：新建时是否立即启动（已有同名服务沿用原启用状态）。
 ///
-/// **运行方式固定为影子模式**（与包安装、自升级一致，不回退标准模式）：主程序被复制到
-/// `{目录}/../shadow/{名称}-{md5前8位}` 运行，源文件不被占用——覆盖源程序即自动升级
-/// （5 秒检测 → 重建影子 → 重启）；配置/数据/日志始终落在原目录。
-/// 影子只复制**主程序单文件**：带同目录依赖（DLL / JAR 旁文件 / runtimeconfig）的程序，
-/// 装好后需把该服务模式改为 `Standard`（与 README 3.3「C# 框架依赖包」同一口径）。
+/// **运行方式固定为影子模式**（与包安装、自升级一致，不回退标准模式）：
+/// - 单文件程序：只复制主程序到 `{目录}/../shadow/{名称}-{md5前8位}`；
+/// - **多文件程序（.NET 目录等）**：整目录复制到影子（含 dll / deps / runtimeconfig / 静态资源），
+///   但**不复制 `Data` / `Log` / `Temp` / `Cache` 等运行期目录**——数据/日志仍在原目录；
+/// 覆盖主程序即自动升级（md5 变化 → 重建影子 → 重启）；配置以工作目录为准，每次启动前同步进影子。
+/// 程序需按环境变量 `BasePath` 定位数据目录（星尘标准契约）；把数据写在 exe 旁边的第三方程序
+/// 应改用 `Standard` 模式（原地运行）。
 ///
 /// 安全边界：拒绝根目录/盘符根、星尘自身目录及其上级、星尘影子目录；
 /// 同名服务已存在且工作目录不同时直接报错（避免误改别人的应用）。
@@ -601,6 +604,7 @@ pub fn install_from_dir(
     manager: &AppManager,
     dir: &Path,
     name_hint: Option<&str>,
+    program_hint: Option<&str>,
     auto_start: bool,
 ) -> Result<Deployed, String> {
     let base = manager.base().to_path_buf();
@@ -617,7 +621,21 @@ pub fn install_from_dir(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_default();
-    let rel = find_program(&dir, &probe)?;
+    let rel = match program_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hint) => {
+            let p = Path::new(hint);
+            if p.is_absolute() || hint.contains("..") {
+                return Err(
+                    "主程序文件请填相对目录的路径（不允许绝对路径或 ..）".to_string()
+                );
+            }
+            if !dir.join(p).is_file() {
+                return Err(format!("主程序文件不存在：{}", dir.join(p).display()));
+            }
+            p.to_path_buf()
+        }
+        None => find_program(&dir, &probe)?,
+    };
     let program = dir.join(&rel);
     ensure_platform(&program)?;
 
@@ -856,7 +874,7 @@ fn find_program(root: &Path, hint: &str) -> Result<PathBuf, String> {
     collect_executables(root, 0, &mut candidates);
     if candidates.is_empty() {
         return Err(format!(
-            "包内未找到可执行文件（探测名：{hint}）；请确认上传的是对应平台的发行包"
+            "包内未找到可执行文件或脚本入口（探测名：{hint}）；可在安装时填写「主程序文件」指定"
         ));
     }
 
@@ -1393,7 +1411,7 @@ mod tests {
 
         let app_dir = tmp.join("demo-install");
         write_program(&app_dir, "demo-install");
-        let out = install_from_dir(&manager, &app_dir, None, false).unwrap();
+        let out = install_from_dir(&manager, &app_dir, None, None, false).unwrap();
         assert_eq!(out.name, "demo-install");
         assert!(!out.updated);
         assert!(!out.started);
@@ -1414,11 +1432,11 @@ mod tests {
         let other = tmp.join("other-install");
         write_program(&other, "other-install");
         let err =
-            install_from_dir(&manager, &other, Some("demo-install"), false).unwrap_err();
+            install_from_dir(&manager, &other, Some("demo-install"), None, false).unwrap_err();
         assert!(err.contains("已存在同名服务"), "实际：{err}");
 
         // 同名同目录 → 更新而非新增
-        let out2 = install_from_dir(&manager, &app_dir, Some("demo-install"), false).unwrap();
+        let out2 = install_from_dir(&manager, &app_dir, Some("demo-install"), None, false).unwrap();
         assert!(out2.updated);
         assert_eq!(
             manager.config().find_app("demo-install").unwrap().mode,
@@ -1427,8 +1445,45 @@ mod tests {
 
         // 边界：根目录/盘符根、星尘自身目录
         #[cfg(unix)]
-        assert!(install_from_dir(&manager, Path::new("/"), None, false).is_err());
-        assert!(install_from_dir(&manager, &base, None, false).is_err());
+        assert!(install_from_dir(&manager, Path::new("/"), None, None, false).is_err());
+        assert!(install_from_dir(&manager, &base, None, None, false).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 手动指定主程序文件（多入口目录，如 app.py + worker.py），并按扩展名选解释器。
+    #[test]
+    fn install_from_dir_honors_program_hint() {
+        use crate::config::AgentConfig;
+
+        let tmp = temp_dir("install-hint");
+        let base = tmp.join("agent");
+        std::fs::create_dir_all(base.join("Config")).unwrap();
+        let manager = AppManager::new(&base, AgentConfig::default());
+
+        let app_dir = tmp.join("pyapp");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("app.py"), b"print(1)").unwrap();
+        std::fs::write(app_dir.join("worker.py"), b"print(2)").unwrap();
+        std::fs::write(app_dir.join("install.sh"), b"#!/bin/sh").unwrap();
+
+        // 不指定：两个同名权重脚本 + 辅助脚本，自动识别不唯一 → 报错提示指定
+        assert!(install_from_dir(&manager, &app_dir, Some("pyapp"), None, false).is_err());
+
+        // 指定 worker.py
+        let out =
+            install_from_dir(&manager, &app_dir, Some("pyapp"), Some("worker.py"), false)
+                .unwrap();
+        assert!(out.program.ends_with("worker.py"));
+        let app = manager.config().find_app("pyapp").cloned().expect("应注册");
+        assert_eq!(app.mode, "shadow");
+        assert!(app.file_name.ends_with("worker.py"));
+
+        // 绝对路径 / .. 被拒
+        assert!(
+            install_from_dir(&manager, &app_dir, Some("pyapp2"), Some("../x.py"), false)
+                .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

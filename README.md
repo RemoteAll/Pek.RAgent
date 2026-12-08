@@ -158,9 +158,15 @@ sudo /www/Agent/pek-ragent -update /tmp/pek-ragent-new    # 升级 + 重启服�
 **主路径：Web 面板**——「子服务」页「📦 上传应用包」或直接把 `.zip` / `.tar.gz` 拖进页面，
 服务端自动解压、识别主程序、落工作目录并按影子模式注册启动；**包内不需要任何安装脚本**，
 升级=重复上传同名包。程序**已经在机器上**（客户自己放的、别的安装器装的）时，用「📁 从目录安装」：
-填程序目录（可选服务名）即可——星尘识别主程序后**同样以影子模式运行**（副本在
-`{目录}/../shadow/` 下跑，不占用源文件，覆盖源程序即升级），配置/数据/日志仍在原目录。
-C# 框架依赖包请用自包含单文件发布，或装完把该服务模式改为 `Standard`。
+填程序目录（可选服务名）即可——星尘识别主程序后**同样以影子模式运行**：
+单文件程序只复制主程序，**多文件程序（.NET 等）整目录复制**（含 dll / deps / runtimeconfig / 静态资源），
+`Data` / `Log` 等运行期目录不复制（数据与日志仍在原目录）；覆盖主程序即升级。
+程序按 `BasePath` 环境变量定位数据目录（星尘标准契约）；把数据写在 exe 旁边的第三方程序请改用 `Standard` 模式。
+**执行模板（按主程序扩展名自动选解释器）**：`.exe`（直接跑）、`.dll`（`dotnet`）、
+`.jar`（`java -jar`）、`.py`（`python3`/`python`）、`.js/.mjs/.cjs`（`node`）、`.php`（`php`）、
+`.sh`（`sh`）、`.bat/.cmd`（`cmd /c`）、`.ps1`（`powershell`/`pwsh -File`）；
+需要其它解释器时用「➕ 添加服务」把 `FileName` 填命令名、`Arguments` 填脚本路径（不含路径分隔符按 PATH 解析）。
+命令行等价入口：`pek-ragent -AppInstall <目录> [名称] [program=相对路径] [start=0]`。
 
 **权限分工**：管理员可自行 SSH 安装（`install-app.sh`），也可用面板；**其他使用者只给 Web 面板**
 （不提供 SSH）。Web 在线终端对这些人同样受控：每条完整命令写入审计，危险命令默认二次确认
@@ -238,6 +244,8 @@ Pek.RAgent	版本：0.1.4	发布：2026-10-09 10:00:00
 | `-StartService <名称>` | 启动子服务（同时启用，允许守护自动拉起） |
 | `-StopService <名称>` | 停止子服务（同时禁用，防止守护重新拉起） |
 | `-RestartService <名称>` | 重启子服务（先禁用→停止→启用→启动；停止失败会中止，避免重复拉起） |
+| `-AddService <名称> <程序路径> [工作目录] [启动参数]` | 直接写配置注册/更新子服务（不经面板） |
+| `-AppInstall <目录> [名称] [program=相对路径] [start=0]` | 从目录安装子服务：识别主程序（`program=` 手动指定）、目录即工作目录、**固定影子模式**；与面板「📁 从目录安装」同一实现 |
 
 ### 4.3 其它
 
@@ -554,7 +562,7 @@ access_log /www/wwwlogs/example.com.log agent_bw;
 | `GET /star/services`、`POST /star/startService`、`POST /star/stopService`、`POST /star/restartService` | 子服务列表与操作 |
 | `POST /star/addService`、`POST /star/removeService` | 子服务新增/更新与删除（持久化到配置） |
 | `POST /star/appDeploy` | 应用包一键部署（请求体=包内容；查询参数 `fileName` 包名、`name` 服务名（留空自动识别）、`arguments` 启动参数、`autoStart=1/0`）：自动解压 `.zip`/`.tar.gz`、识别主程序、写入工作目录并注册子服务 |
-| `POST /star/appInstall` | 从本机目录安装（JSON `{"dir","name?","autoStart?"}`）：识别目录内主程序，把该目录作为工作目录注册子服务，**固定影子模式**（`{目录}/../shadow/` 下运行主程序副本）；同名服务指向其它目录时拒绝 |
+| `POST /star/appInstall` | 从本机目录安装（JSON `{"dir","name?","program?","autoStart?"}`）：识别目录内主程序（`program` 可手动指定相对路径），把该目录作为工作目录注册子服务，**固定影子模式**（程序副本在 `{目录}/../shadow/` 下运行；多文件目录整目录复制，`Data`/`Log` 不复制）；同名服务指向其它目录时拒绝 |
 | `GET /star/starAgentScan` | 扫描 C# 版星尘（`?dir=` 安装目录，留空自动探测）：返回子服务清单、C# 服务已安装/运行状态；未找到时 `found=false` + 常见路径候选 |
 | `POST /star/starAgentMigrate` | 从 C# 星尘一键迁移（`?dir=&names=&stopApps=&stopService=&disableService=&startApps=`）：停 C# 子服务 → 停/禁用 C# 星尘服务 → 导入配置（相对路径绝对化）→ 启动 |
 | `GET /star/getStarConfig`、`POST /star/updateStarConfig` | 星尘配置读取/更新 |

@@ -236,10 +236,16 @@ pub fn prepare(ctx: &PrepareContext, app: &AppConfig) -> Result<Prepared, String
                 audit_shadow_data(&sdir);
                 run_file = find_exe(&sdir, &app.name, &mut args_text);
             } else if let Some(src) = locate_program(ctx.base, &work, &file_name) {
-                // 单文件可执行：同样走影子（复制运行副本），支持“运行中替换实际目录文件”；
-                // 配置与数据始终按实际工作目录；用户只需操作实际目录，无需关心影子位置
-                let hash = dhrust::sign::md5_file_hex(&src)
-                    .map_err(|e| format!("计算文件哈希失败：{}", e))?;
+                // 无 zip 包：程序（单文件或多文件目录）同样进影子，支持“运行中替换实际目录文件”。
+                // 换版判据：单文件 = 程序文件 MD5；多文件 = 主程序内容 + 目录清单（依赖变化也重建）。
+                let src_dir = src.parent().unwrap_or_else(|| Path::new("."));
+                let multi = is_multi_file_app(src_dir);
+                let hash = if multi {
+                    program_set_signature(src_dir, &src)?
+                } else {
+                    dhrust::sign::md5_file_hex(&src)
+                        .map_err(|e| format!("计算文件哈希失败：{}", e))?
+                };
                 let hash8 = hash.get(..8).unwrap_or(&hash).to_ascii_lowercase();
 
                 let sdir = match ctx.shadow_override {
@@ -251,22 +257,38 @@ pub fn prepare(ctx: &PrepareContext, app: &AppConfig) -> Result<Prepared, String
                 let dst = sdir.join(leaf);
                 if !dst.is_file() {
                     clean_old_shadows(sdir.parent().unwrap_or(Path::new(".")), &app.name);
-                    util::log_format(
-                        "影子模式，复制到影子目录：{}",
-                        &[&sdir.display().to_string()],
-                    );
                     std::fs::create_dir_all(&sdir)
                         .map_err(|e| format!("创建影子目录失败 {}：{}", sdir.display(), e))?;
-                    std::fs::copy(&src, &dst).map_err(|e| {
-                        format!(
-                            "复制到影子目录失败 {} -> {}：{}",
-                            src.display(),
-                            dst.display(),
-                            e
-                        )
-                    })?;
+                    if multi {
+                        // 多文件应用（.NET 目录 / 插件式程序）：整目录复制，保留依赖关系
+                        util::log_format(
+                            "影子模式（多文件应用），复制程序目录：{} → {}",
+                            &[
+                                &src_dir.display().to_string(),
+                                &sdir.display().to_string(),
+                            ],
+                        );
+                        copy_program_tree(src_dir, &sdir)?;
+                    } else {
+                        util::log_format(
+                            "影子模式，复制到影子目录：{}",
+                            &[&sdir.display().to_string()],
+                        );
+                        std::fs::copy(&src, &dst).map_err(|e| {
+                            format!(
+                                "复制到影子目录失败 {} -> {}：{}",
+                                src.display(),
+                                dst.display(),
+                                e
+                            )
+                        })?;
+                    }
                 }
 
+                // 目录/多文件形态的配置以工作目录为准：用户在部署目录改了配置，重启后影子副本必须跟上。
+                // （zip 包分支不执行这一步 —— 与 C# `ShadowDeployStrategy` 口径一致：包内配置只在首次
+                // 种到工作目录，应用靠 `BasePath` 读工作目录。）
+                sync_config_to_shadow(&work, &sdir);
                 shadow = Some(sdir);
                 if let Some(p) = &shadow {
                     audit_shadow_data(p);
@@ -378,23 +400,78 @@ fn make_executable(path: &Path) {
 }
 
 /// 组装启动程序与参数（.dll → dotnet，.jar → java）。
+/// 程序是辅助脚本（安装/卸载/启动器），不作为主程序候选。
+fn is_aux_script(name: &str) -> bool {
+    const PREFIX: &[&str] = &["install", "uninstall", "setup", "start.", "stop."];
+    const SUFFIX: &[&str] = &[".ps1", ".sh", ".bat", ".cmd", ".py", ".js", ".php"];
+    let lower = name.to_ascii_lowercase();
+    SUFFIX.iter().any(|s| lower.ends_with(s)) && PREFIX.iter().any(|p| lower.starts_with(p))
+}
+
+/// 按扩展名/文件名解析「用什么程序启动」（执行模板）。
+///
+/// 与 C# 对齐的最小集（`.dll → dotnet`、`.jar → java -jar`），并补齐脚本解释器：
+/// `.py/.pyw → python(3)`、`.js/.mjs/.cjs → node`、`.php → php`、`.sh → sh`、
+/// `.bat/.cmd → cmd /c`、`.ps1 → powershell/pwsh -File`；其余按程序本身直接执行。
+///
+/// 需要**手动覆盖**时不新增配置字段：「添加服务」把 `FileName` 填解释器（如 `bun`）、
+/// `Arguments` 填脚本路径即可（不含路径分隔符的 FileName 按系统命令走 PATH）。
 fn build_program(run_file: PathBuf, args_text: &str) -> (String, Vec<String>, Option<PathBuf>) {
     let ext = run_file
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     let mut args = dhrust::io::split_args(args_text);
+    let file = run_file.to_string_lossy().into_owned();
 
     match ext.as_str() {
         "dll" => {
-            let mut v = vec![run_file.to_string_lossy().into_owned()];
+            let mut v = vec![file];
             v.append(&mut args);
             ("dotnet".to_string(), v, Some(run_file))
         }
         "jar" => {
-            let mut v = vec!["-jar".to_string(), run_file.to_string_lossy().into_owned()];
+            let mut v = vec!["-jar".to_string(), file];
             v.append(&mut args);
             ("java".to_string(), v, Some(run_file))
+        }
+        "py" | "pyw" => {
+            let mut v = vec![file];
+            v.append(&mut args);
+            let python = if cfg!(windows) { "python" } else { "python3" };
+            (python.to_string(), v, Some(run_file))
+        }
+        "js" | "mjs" | "cjs" => {
+            let mut v = vec![file];
+            v.append(&mut args);
+            ("node".to_string(), v, Some(run_file))
+        }
+        "php" => {
+            let mut v = vec![file];
+            v.append(&mut args);
+            ("php".to_string(), v, Some(run_file))
+        }
+        "sh" => {
+            let mut v = vec![file];
+            v.append(&mut args);
+            ("sh".to_string(), v, Some(run_file))
+        }
+        "bat" | "cmd" => {
+            let mut v = vec!["/c".to_string(), file];
+            v.append(&mut args);
+            ("cmd".to_string(), v, Some(run_file))
+        }
+        "ps1" => {
+            let mut v = vec![
+                "-NoProfile".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-File".to_string(),
+                file,
+            ];
+            v.append(&mut args);
+            let shell = if cfg!(windows) { "powershell" } else { "pwsh" };
+            (shell.to_string(), v, Some(run_file))
         }
         _ => {
             #[cfg(unix)]
@@ -406,7 +483,7 @@ fn build_program(run_file: PathBuf, args_text: &str) -> (String, Vec<String>, Op
                     let _ = std::fs::set_permissions(&run_file, perm);
                 }
             }
-            (run_file.to_string_lossy().into_owned(), args, Some(run_file))
+            (file, args, Some(run_file))
         }
     }
 }
@@ -517,6 +594,205 @@ pub fn shadow_base(work: &Path) -> PathBuf {
     let tmp = std::env::temp_dir().join("pek-ragent-shadow");
     let _ = std::fs::create_dir_all(&tmp);
     tmp
+}
+
+/// 目录是不是**多文件应用**（需要整目录影子复制）。
+///
+/// 判据（程序目录里存在任一）：`*.runtimeconfig.json` / `*.deps.json`、
+/// 或 `.dll` / `.so` / `.dylib` / `.jar` 旁文件。
+/// 单文件程序（Rust / Go / C++ 自包含）目录里没有这些，仍按单文件复制（快、省空间）。
+fn is_multi_file_app(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".runtimeconfig.json") || name.ends_with(".deps.json") {
+            return true;
+        }
+        let ext = Path::new(&name)
+            .extension()
+            .map(|x| x.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "dll" | "so" | "dylib" | "jar") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 影子复制/签名共同跳过的运行期目录名（任意层级）。
+///
+/// **影子不做数据落点**：这些目录里的内容属于运行期数据/日志，既不进影子也不参与换版签名。
+const SKIP_TREE_DIRS: &[&str] = &[
+    "data", "log", "logs", "temp", "tmp", "cache", "backups", "shadow",
+];
+
+/// 递归复制程序目录到影子目录（多文件应用：.NET 的 dll / deps / runtimeconfig、原生插件等）。
+///
+/// 跳过（**影子不做数据落点**）：
+/// - 任意层级名为 `Data` / `Log` / `Logs` / `Temp` / `Tmp` / `Cache` / `Backups` / `shadow` 的目录；
+/// - `*.log` / `*.tmp` / `*.del` 文件；
+/// - 符号链接（不跟随，防环/逃逸）；
+/// - 影子目录自身（影子可能位于程序目录之下）。
+///
+/// 失败即中止：宁可这次不启动，也不要跑一个缺依赖的副本。
+fn copy_program_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((from, to)) = stack.pop() {
+        std::fs::create_dir_all(&to)
+            .map_err(|e| format!("创建影子目录失败 {}：{e}", to.display()))?;
+        let rd = std::fs::read_dir(&from)
+            .map_err(|e| format!("读取程序目录失败 {}：{e}", from.display()))?;
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            let target = to.join(&name);
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("读取条目类型失败 {}：{e}", path.display()))?;
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if SKIP_TREE_DIRS.contains(&lower.as_str()) || path == dst || path.starts_with(dst) {
+                    continue;
+                }
+                stack.push((path, target));
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            if lower.ends_with(".log") || lower.ends_with(".tmp") || lower.ends_with(".del") {
+                continue;
+            }
+            std::fs::copy(&path, &target).map_err(|e| {
+                format!(
+                    "复制到影子目录失败 {} -> {}：{e}",
+                    path.display(),
+                    target.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// 程序集合签名（多文件应用的换版判据）：主程序**内容** MD5 + 目录清单（`相对路径|大小`）。
+///
+/// 为什么不能只看主程序：.NET 目录升级常只换某个依赖 dll（app.dll 不变），
+/// 只看主程序会让影子停在旧版本。为什么不逐个文件算内容哈希：目录树可能上百 MB，
+/// 每次启动都读一遍会把启动拖慢；主程序仍按内容精确比对（覆盖 exe 即升级）。
+///
+/// 排除口径与 [`copy_program_tree`] 完全一致（数据/日志目录、临时文件、符号链接不参与）。
+fn program_set_signature(src_dir: &Path, program: &Path) -> Result<String, String> {
+    let main = dhrust::sign::md5_file_hex(program)
+        .map_err(|e| format!("计算主程序哈希失败 {}：{e}", program.display()))?;
+    let mut entries: Vec<String> = Vec::new();
+    let mut stack = vec![src_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = std::fs::read_dir(&dir)
+            .map_err(|e| format!("读取程序目录失败 {}：{e}", dir.display()))?;
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if ft.is_dir() {
+                if SKIP_TREE_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            if name.ends_with(".log") || name.ends_with(".tmp") || name.ends_with(".del") {
+                continue;
+            }
+            if path == program {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(src_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            // 根级配置（appsettings.json 等）是运行期配置：工作目录为真相源、每次启动同步进影子，
+            // 不算程序变更（否则改配置就会整目录重拷贝）。但 `*.deps.json` /
+            // `*.runtimeconfig.json` 是程序描述文件，必须参与签名。
+            let ext = path
+                .extension()
+                .map(|x| x.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !rel.contains('/')
+                && matches!(ext.as_str(), "json" | "config" | "xml" | "yml" | "ini")
+                && !name.ends_with(".deps.json")
+                && !name.ends_with(".runtimeconfig.json")
+            {
+                continue;
+            }
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            entries.push(format!("{rel}|{size}"));
+        }
+    }
+    entries.sort();
+    let mut text = String::with_capacity(main.len() + entries.len() * 32 + 16);
+    text.push_str(&main);
+    text.push('\n');
+    for e in entries {
+        text.push_str(&e);
+        text.push('\n');
+    }
+    Ok(dhrust::sign::md5_hex(&text))
+}
+
+/// 把**工作目录里的配置文件**同步进影子目录（仅「目录安装 / 多文件」形态使用）。
+///
+/// 场景：这类应用的工作目录就是程序所在目录，用户在部署目录改了 `appsettings.json`
+/// （或 Agent 配置里的 `Overwrite` 文件），影子副本里仍是旧副本；不覆盖的话，重启后
+/// 应用读到的还是旧配置。
+/// zip 包分支不走这里（对齐 C# `ShadowDeployStrategy`：包内配置只在首次种到工作目录）。
+/// 只处理根级配置文件（`json` / `config` / `xml` / `yml` / `ini`），不碰数据目录。
+fn sync_config_to_shadow(work: &Path, shadow: &Path) {
+    if work == shadow {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(work) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .map(|x| x.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "json" | "config" | "xml" | "yml" | "ini") {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let dst = shadow.join(name);
+        if let Err(e) = copy_file_safe(&path, &dst) {
+            util::log_format(
+                "同步配置到影子失败：{}（{}）",
+                &[&name.to_string_lossy(), &e.to_string()],
+            );
+        }
+    }
 }
 
 /// 剔除启动参数里「`--base <影子目录>`」（含 `--base=<影子目录>` 写法）。
@@ -829,6 +1105,32 @@ pub fn find_exe(dir: &Path, name: &str, arguments: &mut String) -> Option<PathBu
         return Some(p);
     }
 
+    // 8. 脚本入口：name.py / .js / .php / .sh / .ps1 / .bat / .cmd（执行模板见 build_program）
+    const SCRIPT_EXTS: &[&str] = &["py", "pyw", "js", "mjs", "cjs", "php", "sh", "ps1", "bat", "cmd"];
+    for ext in SCRIPT_EXTS {
+        if let Some(p) = find(&format!("{name}.{ext}")) {
+            return Some(p);
+        }
+    }
+
+    // 9. 目录内**唯一**的脚本入口（排除 install/uninstall/setup/start/stop 等辅助脚本）
+    let scripts: Vec<PathBuf> = entries
+        .iter()
+        .filter(|p| {
+            let Some(fname) = p.file_name() else { return false };
+            let fname = fname.to_string_lossy();
+            let ok_ext = p
+                .extension()
+                .map(|e| SCRIPT_EXTS.iter().any(|x| e.to_string_lossy().eq_ignore_ascii_case(x)))
+                .unwrap_or(false);
+            ok_ext && !is_aux_script(&fname)
+        })
+        .cloned()
+        .collect();
+    if scripts.len() == 1 {
+        return Some(scripts[0].clone());
+    }
+
     None
 }
 
@@ -962,6 +1264,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// 多文件应用（.NET 目录形态）：影子复制整目录（含依赖），但不复制 Data/Log。
+    #[test]
+    fn shadow_multifile_copies_dependencies_and_skips_data() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ragent-shadow-multi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let appdir = tmp.join("deploy").join("netapp");
+        std::fs::create_dir_all(appdir.join("Data")).unwrap();
+        std::fs::create_dir_all(appdir.join("Log")).unwrap();
+        std::fs::create_dir_all(appdir.join("wwwroot")).unwrap();
+        std::fs::write(appdir.join("netapp.bin"), b"v1").unwrap();
+        std::fs::write(appdir.join("Dep.dll"), b"dll").unwrap();
+        std::fs::write(appdir.join("netapp.runtimeconfig.json"), b"{}").unwrap();
+        std::fs::write(appdir.join("Data/app.db"), b"db").unwrap();
+        std::fs::write(appdir.join("Log/a.log"), b"log").unwrap();
+        std::fs::write(appdir.join("wwwroot/index.html"), b"<html>").unwrap();
+        std::fs::write(appdir.join("appsettings.json"), b"{\"work\":true}").unwrap();
+
+        let mut app = AppConfig {
+            name: "netapp".to_string(),
+            file_name: appdir.join("netapp.bin").to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        };
+        app.working_directory = Some(appdir.to_string_lossy().into_owned());
+        app.mode = "shadow".to_string();
+
+        let global = AgentConfig::default();
+        let ctx = PrepareContext {
+            base: &tmp,
+            global: &global,
+            retry: false,
+            shadow_override: None,
+        };
+        let p = prepare(&ctx, &app).unwrap();
+        let sdir = p.shadow.clone().expect("多文件应用应建立影子目录");
+        assert!(Path::new(&p.program).is_file(), "影子内主程序应存在");
+        assert!(Path::new(&p.program).starts_with(&sdir));
+        assert!(sdir.join("Dep.dll").is_file(), "依赖 dll 必须进影子");
+        assert!(sdir.join("netapp.runtimeconfig.json").is_file());
+        assert!(
+            sdir.join("wwwroot/index.html").is_file(),
+            "静态资源目录要复制"
+        );
+        assert!(!sdir.join("Data").exists(), "运行期数据不进影子");
+        assert!(!sdir.join("Log").exists(), "日志不进影子");
+        assert_eq!(p.work_dir, util::lexical_normalize(&appdir), "数据目录仍是原目录");
+
+        // 工作目录改了配置 → 再次 prepare 时影子副本要同步成新配置
+        std::fs::write(appdir.join("appsettings.json"), b"{\"work\":false}").unwrap();
+        let p2 = prepare(&ctx, &app).unwrap();
+        let sdir2 = p2.shadow.unwrap();
+        assert_eq!(sdir2, sdir, "程序未变，复用同一影子目录");
+        let text = std::fs::read_to_string(sdir2.join("appsettings.json")).unwrap();
+        assert!(text.contains("false"), "工作目录配置应同步进影子：{text}");
+
+        // 只换依赖 dll（主程序不变）：签名变化 → 重建影子（否则影子会停在旧依赖）
+        std::fs::write(appdir.join("Dep.dll"), b"dll-v2-longer").unwrap();
+        let p3 = prepare(&ctx, &app).unwrap();
+        let sdir3 = p3.shadow.unwrap();
+        assert_ne!(sdir3, sdir2, "依赖变化应产生新影子目录");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn find_exe_prefers_exact_name() {
         let dir = std::env::temp_dir().join(format!("ragent-test-{}", std::process::id()));
@@ -986,6 +1357,62 @@ mod tests {
         let mut args = String::new();
         let found = find_exe(&dir, "nomatch", &mut args).unwrap();
         assert_eq!(found.file_name().unwrap(), "only.exe");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 执行模板：按扩展名选解释器（与 dll→dotnet / jar→java 同一套）。
+    #[test]
+    fn build_program_maps_language_templates() {
+        let dir = std::env::temp_dir().join(format!("ragent-prog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("app.py", py, &[]),
+            ("app.js", "node", &[]),
+            ("app.php", "php", &[]),
+            ("app.sh", "sh", &[]),
+            ("app.bat", "cmd", &["/c"]),
+        ];
+        for (file, interp, prefix) in cases {
+            let p = dir.join(file);
+            std::fs::write(&p, b"x").unwrap();
+            let (program, args, run) = build_program(p.clone(), "--port 1");
+            assert_eq!(&program, interp, "{file}");
+            let mut want: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
+            want.push(p.to_string_lossy().into_owned());
+            want.push("--port".to_string());
+            want.push("1".to_string());
+            assert_eq!(args, want, "{file}");
+            assert_eq!(run.as_deref(), Some(p.as_path()));
+        }
+
+        let p = dir.join("app.ps1");
+        std::fs::write(&p, b"#").unwrap();
+        let (program, args, _) = build_program(p.clone(), "");
+        assert!(program == "powershell" || program == "pwsh", "{program}");
+        assert_eq!(args[0], "-NoProfile");
+        assert_eq!(args[4], p.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 脚本入口识别：按名称命中，以及「唯一脚本」兜底（排除 install.sh 之类）。
+    #[test]
+    fn find_exe_finds_script_entry() {
+        let dir = std::env::temp_dir().join(format!("ragent-script-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.py"), b"print(1)").unwrap();
+        std::fs::write(dir.join("install.sh"), b"#!/bin/sh").unwrap();
+
+        let mut args = String::new();
+        let found = find_exe(&dir, "app", &mut args).unwrap();
+        assert_eq!(found.file_name().unwrap(), "app.py");
+
+        // 名称不匹配时：唯一脚本兜底（install.sh 属于辅助脚本被排除）
+        let found = find_exe(&dir, "nomatch", &mut args).unwrap();
+        assert_eq!(found.file_name().unwrap(), "app.py");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

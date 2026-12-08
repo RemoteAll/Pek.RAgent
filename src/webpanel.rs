@@ -3166,7 +3166,7 @@ fn app_deploy(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
     }
 }
 
-/// 从本机目录安装子服务：`POST /star/appInstall`，JSON `{"dir","name?","autoStart?"}`。
+/// 从本机目录安装子服务：`POST /star/appInstall`，JSON `{"dir","name?","program?","autoStart?"}`。
 ///
 /// 用于「程序已经在机器上」的场景：星尘按目录识别主程序，把该目录作为工作目录注册
 /// 子服务并**一律以影子模式运行**（程序副本在 `{目录}/../shadow/` 下跑，源文件可运行中
@@ -3190,12 +3190,16 @@ fn app_install(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
         .and_then(|v| v.as_str())
         .map(|v| v.trim())
         .filter(|v| !v.is_empty());
+    let program = field(&body, "program")
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty());
     let auto_start = field(&body, "autoStart")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
     let path = crate::util::resolve(panel.base(), &dir);
-    match crate::apppkg::install_from_dir(panel.manager.as_ref(), &path, name, auto_start) {
+    match crate::apppkg::install_from_dir(panel.manager.as_ref(), &path, name, program, auto_start) {
         Ok(d) => {
             let state = if d.started {
                 "已启动".to_string()

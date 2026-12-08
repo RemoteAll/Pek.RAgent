@@ -91,6 +91,7 @@ pub fn run(args: &[String], base: &Path) -> i32 {
         "stopservice" => cmd_app_op_cli(base, args, AppOp::Stop),
         "restartservice" => cmd_app_op_cli(base, args, AppOp::Restart),
         "addservice" | "add" => cmd_add_service(base, args),
+        "appinstall" | "installapp" => cmd_app_install(base, args),
         "showmachineinfo" | "machineinfo" | "info" => {
             println!("{}", sys::machine_info());
             0
@@ -690,6 +691,85 @@ fn cmd_add_service(base: &Path, args: &[String]) -> i32 {
     }
 
     cmd_app_op(base, AppOp::Start, name)
+}
+
+/// 从目录安装子服务：`-AppInstall <目录> [名称] [program=相对路径] [start=0]`。
+///
+/// 与面板「📁 从目录安装」同一实现（[`crate::apppkg::install_from_dir`]）：识别主程序、
+/// 目录即工作目录、**固定影子模式**；程序已在机器上时用它（不必打包上传）。
+/// `program=` 用于目录里有多个入口时手动指定；`start=0` 安装后不启动。
+fn cmd_app_install(base: &Path, args: &[String]) -> i32 {
+    let mut dir: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut program: Option<String> = None;
+    let mut auto_start = true;
+    for a in args.iter().skip(1) {
+        let t = a.trim();
+        if t.is_empty() || t.starts_with('-') {
+            continue;
+        }
+        if let Some(v) = t.strip_prefix("program=") {
+            let v = v.trim();
+            if !v.is_empty() {
+                program = Some(v.to_string());
+            }
+            continue;
+        }
+        if let Some(v) = t.strip_prefix("start=") {
+            auto_start = !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            );
+            continue;
+        }
+        if dir.is_none() {
+            dir = Some(t.to_string());
+        } else if name.is_none() {
+            name = Some(t.to_string());
+        }
+    }
+    let Some(dir) = dir else {
+        println!("用法：-AppInstall <目录> [名称] [program=相对路径] [start=0]");
+        println!("示例：pek-ragent -AppInstall /opt/myapp myapp");
+        return 2;
+    };
+
+    let path = crate::util::resolve(base, &dir);
+    let cfg = AgentConfig::load(base);
+    let manager = crate::manager::AppManager::new(base, cfg);
+    match crate::apppkg::install_from_dir(
+        &manager,
+        &path,
+        name.as_deref(),
+        program.as_deref(),
+        false,
+    ) {
+        Ok(d) => {
+            println!(
+                "已{}子服务 [{}] → {}（工作目录 {}，影子运行）",
+                if d.updated { "更新" } else { "安装" },
+                d.name,
+                d.program.display(),
+                d.work_dir.display()
+            );
+            if !probe_agent_alive(base) {
+                println!("星尘未运行：配置已保存，星尘启动时会自动拉起该服务");
+                return 0;
+            }
+            match api_get(base, "ReloadConfig", Duration::from_secs(30)) {
+                Ok(_) => println!("星尘已重新加载配置"),
+                Err(e) => println!("重载请求失败（{e}），星尘将在下一轮自动检测（≤30 秒）"),
+            }
+            if auto_start {
+                let _ = cmd_app_op(base, AppOp::Start, &d.name);
+            }
+            0
+        }
+        Err(e) => {
+            println!("安装失败：{e}");
+            1
+        }
+    }
 }
 
 /// 命令行应用操作：`-StartService <名称>`。
@@ -1345,6 +1425,7 @@ fn print_help() {
   pek-ragent -StopService <名称>    停止子服务（同时禁用，防止自动拉起）
   pek-ragent -RestartService <名称> 重启子服务
   pek-ragent -AddService <名称> <程序路径> [目录] [参数]
+  pek-ragent -AppInstall <目录> [名称] [program=相对路径]  从目录安装子服务（识别主程序，影子模式）
                                     注册子服务并启用（安装脚本用；星尘在跑则立即拉起）
 
 一次性拉起 zip（影子目录，不纳入守护）：
