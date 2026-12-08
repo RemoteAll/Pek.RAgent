@@ -178,15 +178,197 @@ pub trait StoreFetcher {
 pub struct HttpFetcher;
 
 /// 小文件（清单 / 签名）整体超时。
-const SMALL_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+///
+/// **不能按「小文件就该快」来定**：2026-12-08 本机实测发行源
+/// `https://p.sc8.fun/store/agents/catalog.json`：DNS 52ms、TCP 63ms、TLS 482ms，
+/// **首字节 TTFB 16.27s** —— 慢的是境外链路等待，不是带宽（清单只有几十 KB）。
+/// 30s 只够贴边，稍一抖动就「请求超时（30s）」，自动升级永远失败
+/// （用户原话：「我之前不是说过境外网络很卡慢么？」）。放宽到 120s 给足抖动余量。
+pub(crate) const SMALL_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// 小文件下载失败后的重试次数（仅传输层错误：超时 / 连接失败 / 连接重置）。
+///
+/// 境外链路慢是常态而非故障：一次 120s 超时后再试一次，成功率显著提升；
+/// HTTP 4xx/5xx 与业务校验错误不重试（重试也不会变好）。
+const SMALL_FETCH_ATTEMPTS: usize = 2;
+
+/// 重试间隔（秒）：给链路一点喘息，不快速打满。
+const SMALL_FETCH_RETRY_DELAY: u64 = 3;
 
 /// 大文件（增量补丁 / 完整升级包）整体超时。
 ///
 /// 注意这是**整体**超时（连接 + 传输合计，见 `dhrust::net::http_client` 的 `tokio::time::timeout`）：
 /// 19 MB 的包要在 30s 内下完需 ≥0.65 MB/s，国内链路或首包慢时必然超时。
 /// 2026-12-08 实测日志就是补丁与完整包「双超时」（「请求超时（30s）」）→ 自动升级永远失败。
-/// 放宽到 10 分钟（≈32 KB/s 也能下完 19 MB）。
-pub const BIG_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+///
+/// 再放宽到 30 分钟：用户实测境外节点“整个包上传完都要几分钟”（≈ 几十 KB/s 量级），
+/// 19 MB 按 20 KB/s 需 ~16 分钟 —— 10 分钟的总预算在这种链路上不够。
+/// 大文件本就跑在独立线程，放大超时不影响面板响应。
+pub const BIG_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// 传输层错误是否值得重试（超时 / 连接失败 / 连接重置 / 中断）。
+///
+/// 判定只看错误文案关键字：这些是「链路问题」，重试有效；
+/// `HTTP 404` / 验签失败 / 大小超限属「确定性失败」，重试无意义。
+/// 另外，**已判定 TCP 都连不上（`重试无用`）时也不再重试**——链路不通时重试只是白等。
+fn retryable_transport_error(err: &str) -> bool {
+    if err.contains("重试无用") {
+        return false;
+    }
+    ["超时", "连接", "connect", "timed out", "reset", "broken pipe", "unreachable"]
+        .iter()
+        .any(|k| err.to_ascii_lowercase().contains(&k.to_ascii_lowercase()) || err.contains(k))
+}
+
+/// 从 URL 取 `host:port`（https 默认 443、http 默认 80；支持 `[v6]:port`）。
+///
+/// 只做**字符串层面**的提取（不引入 url crate）：探测只用得着主机与端口。
+fn host_port_of(url: &str) -> Option<String> {
+    let rest = url.trim().split_once("://").map(|(_, r)| r)?;
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let default_port = if rest.starts_with("http://") { 80 } else { 443 };
+    // IPv6 字面量：[::1] / [::1]:8443
+    if let Some(end) = authority.find(']') {
+        let host = &authority[..=end];
+        let port = authority[end + 1..]
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return Some(format!("{host}:{port}"));
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            let port = p.parse::<u16>().ok()?;
+            Some(format!("{h}:{port}"))
+        }
+        _ => Some(format!("{authority}:{default_port}")),
+    }
+}
+
+/// DNS 解析主机端口：返回（耗时毫秒、地址列表、错误）。
+fn resolve_host(host_port: &str) -> (u128, Vec<std::net::SocketAddr>, Option<String>) {
+    let t0 = std::time::Instant::now();
+    match std::net::ToSocketAddrs::to_socket_addrs(host_port) {
+        Ok(iter) => {
+            let list: Vec<std::net::SocketAddr> = iter.collect();
+            let ms = t0.elapsed().as_millis();
+            if list.is_empty() {
+                (ms, list, Some("解析结果为空".to_string()))
+            } else {
+                (ms, list, None)
+            }
+        }
+        Err(e) => (t0.elapsed().as_millis(), Vec::new(), Some(e.to_string())),
+    }
+}
+
+/// 链路诊断（DNS + TCP 两阶段，供失败日志用；几秒内出结果）。
+fn probe_hint(url: &str) -> String {
+    let Some(host_port) = host_port_of(url) else {
+        return String::new();
+    };
+    let (dns_ms, addrs, dns_err) = resolve_host(&host_port);
+    if let Some(e) = dns_err {
+        return format!(
+            "；链路诊断：DNS 解析 {host_port} 失败（{dns_ms} ms，{e}） → 检查 DNS/域名，**重试无用**"
+        );
+    }
+    let t0 = std::time::Instant::now();
+    let reachable = addrs
+        .iter()
+        .any(|a| std::net::TcpStream::connect_timeout(a, std::time::Duration::from_secs(5)).is_ok());
+    let tcp_ms = t0.elapsed().as_millis();
+    if reachable {
+        format!(
+            "；链路诊断：DNS {dns_ms} ms / TCP {tcp_ms} ms → 链路可通，慢在 TLS/首字节（跨境链路常见），重试有效"
+        )
+    } else {
+        format!(
+            "；链路诊断：DNS {dns_ms} ms / TCP {tcp_ms} ms 连不上（{host_port}） → 路由/防火墙/链路被拦，**重试无用**，请把 AutoUpgradeUrl 换成可访问的近源，或关闭自动升级改用离线升级"
+        )
+    }
+}
+
+/// 全链路自检（CLI `-netdiag`）：DNS → TCP → HTTPS 逐段计时 + 结论。
+///
+/// **必须在目标节点本机跑**才反映真实链路（境外节点的跨境访问与开发机完全不同）。
+pub fn diagnose_link(url: &str, timeout: std::time::Duration) -> String {
+    let mut out = Vec::new();
+    out.push(format!("目标：{url}"));
+    if !is_allowed_url(url) {
+        out.push("地址不允许（仅 https；127.0.0.1 例外）".to_string());
+        return out.join("\n");
+    }
+    let Some(host_port) = host_port_of(url) else {
+        out.push("无法从 URL 解析主机".to_string());
+        return out.join("\n");
+    };
+    let (dns_ms, addrs, dns_err) = resolve_host(&host_port);
+    match &dns_err {
+        None => {
+            let ips: Vec<String> = addrs.iter().map(|a| a.ip().to_string()).collect();
+            out.push(format!("DNS    ：{dns_ms} ms（{}）", ips.join(", ")));
+        }
+        Some(e) => {
+            out.push(format!("DNS    ：失败（{dns_ms} ms，{e}）"));
+            out.push("结论   ：DNS 解析失败 → 检查 DNS/域名；重试无用".to_string());
+            return out.join("\n");
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let reachable = addrs
+        .iter()
+        .any(|a| std::net::TcpStream::connect_timeout(a, std::time::Duration::from_secs(10)).is_ok());
+    let tcp_ms = t0.elapsed().as_millis();
+    if !reachable {
+        out.push(format!("TCP    ：{tcp_ms} ms 连不上（{host_port}）"));
+        out.push(
+            "结论   ：TCP 不通 → 路由/防火墙/链路被拦；重试无用，请换就近源或走代理"
+                .to_string(),
+        );
+        return out.join("\n");
+    }
+    out.push(format!("TCP    ：{tcp_ms} ms（已连接）"));
+    let t0 = std::time::Instant::now();
+    match fetch_blocking_with(url, timeout) {
+        Ok(resp) => {
+            let secs = t0.elapsed().as_secs_f64();
+            let kbps = if secs > 0.0 {
+                resp.body.len() as f64 / 1024.0 / secs
+            } else {
+                0.0
+            };
+            out.push(format!(
+                "HTTPS  ：HTTP {}，耗时 {:.2}s（含 TLS 握手与首字节），{} 字节（≈{:.1} KB/s）",
+                resp.status,
+                secs,
+                resp.body.len(),
+                kbps
+            ));
+            out.push(if secs >= 3.0 {
+                format!(
+                    "结论   ：可通但慢（{secs:.1}s）→ 典型跨境链路；当前小文件超时 120s 且失败会自动重试，能跑通；要更快请换就近源"
+                )
+            } else {
+                format!("结论   ：链路正常（{secs:.2}s）")
+            });
+            out.push(
+                "提示   ：本项只有几 KB，速率主要反映往返延迟；传大包实际可用面板上传（4MB 分片 + 断点续传，不怕断）"
+                    .to_string(),
+            );
+        }
+        Err(e) => {
+            out.push(format!("HTTPS  ：失败，耗时 {:.2}s：{e}", t0.elapsed().as_secs_f64()));
+            out.push("结论   ：TCP 可通但 HTTPS 失败 → 多为 TLS 被中间设备干扰或服务端异常；重试可试，持续失败请换源".to_string());
+        }
+    }
+    out.join("\n")
+}
+
+
 
 /// 阻塞下载（**运行时内安全**：库内独立线程 + join，见 `blocking_request_offthread`）。
 fn fetch_blocking_with(
@@ -203,25 +385,73 @@ fn fetch_blocking_with(
         timeout,
     )
     .map_err(|e| {
-        if e.0.contains("超时") {
+        let detail = if e.0.contains("超时") {
             format!(
-                "下载失败：{}（整体超时 {}s，含连接与传输；{}）",
-                e.0,
+                "（整体超时 {}s，含连接与传输；{}）",
                 timeout.as_secs(),
                 if timeout >= BIG_FETCH_TIMEOUT {
                     "大文件超时多为带宽不足/代理异常"
                 } else {
-                    "小文件超时多为网络不通"
+                    "小文件超时多为境外链路首字节慢/网络不通"
                 }
             )
         } else {
-            format!("下载失败：{}", e.0)
-        }
+            String::new()
+        };
+        // 链路类失败（超时/连接失败/重置）一律追加 TCP 探测结论：
+        // 慢 → 「重试有效」；连不上 → 「重试无用，请换源」。
+        let probe = if !detail.is_empty() || retryable_transport_error(&e.0) {
+            probe_hint(url)
+        } else {
+            String::new()
+        };
+        format!("下载失败：{}{detail}{probe}", e.0)
     })
 }
 
 /// 下载（跟随至多 4 次重定向）；`timeout` 为整体超时。
+///
+/// 小文件档（< [`BIG_FETCH_TIMEOUT`]）对**传输层错误**自动重试 [`SMALL_FETCH_ATTEMPTS`] 次：
+/// 境外链路首字节常需十几秒，一次抖动就超时，重试一次往往就过。
+/// 大文件档不在这里重试——它走 `download_resume`（`.part` + Range），本来就带断点重试。
 fn fetch_bytes(url: &str, max: usize, timeout: std::time::Duration) -> Result<Vec<u8>, String> {
+    let attempts = if timeout >= BIG_FETCH_TIMEOUT {
+        1
+    } else {
+        SMALL_FETCH_ATTEMPTS
+    };
+    let mut last = String::new();
+    for attempt in 1..=attempts {
+        match fetch_bytes_once(url, max, timeout) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let retry = attempt < attempts && retryable_transport_error(&e);
+                if !retry {
+                    return Err(e);
+                }
+                util::log_format(
+                    "下载失败将重试（第 {}/{} 次，{}s 后）：{}",
+                    &[
+                        &(attempt + 1).to_string(),
+                        &attempts.to_string(),
+                        &SMALL_FETCH_RETRY_DELAY.to_string(),
+                        &e,
+                    ],
+                );
+                std::thread::sleep(std::time::Duration::from_secs(SMALL_FETCH_RETRY_DELAY));
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
+/// 单次下载尝试（含重定向跟随）。
+fn fetch_bytes_once(
+    url: &str,
+    max: usize,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
     let mut current = url.trim().to_string();
     for _ in 0..5 {
         if !is_allowed_url(&current) {
@@ -718,6 +948,78 @@ mod tests {
             assert!(validate_id(bad).is_err(), "{bad} 应被拒绝");
         }
         assert!(validate_id(&"a".repeat(65)).is_err());
+    }
+
+    /// 只有「链路类」错误才重试：超时 / 连接失败可重试；HTTP 状态与业务错误不重试。
+    #[test]
+    fn only_transport_errors_are_retried() {
+        assert!(retryable_transport_error(
+            "下载失败：请求超时（120s）（整体超时 120s，含连接与传输；…）"
+        ));
+        assert!(retryable_transport_error("下载失败：Connection refused (os error 111)"));
+        assert!(retryable_transport_error("下载失败：connection reset by peer"));
+        assert!(retryable_transport_error("下载失败：链路不可用 unreachable"));
+        assert!(!retryable_transport_error("下载失败：HTTP 404"));
+        assert!(!retryable_transport_error("发行源签名校验失败：bad signature"));
+        assert!(!retryable_transport_error("内容超出大小上限（20000 > 1024 字节）"));
+    }
+
+    /// 小文件档给足境外链路首字节的余量（实测 TTFB 16.27s，30s 会频繁超时）。
+    #[test]
+    fn small_fetch_timeout_covers_slow_overseas_links() {
+        assert!(
+            SMALL_FETCH_TIMEOUT >= std::time::Duration::from_secs(90),
+            "小文件超时 {}s 对境外链路过短（实测首字节 16s）",
+            SMALL_FETCH_TIMEOUT.as_secs()
+        );
+        assert!(SMALL_FETCH_ATTEMPTS >= 2, "小文件应至少重试一次");
+        assert!(SMALL_FETCH_TIMEOUT < BIG_FETCH_TIMEOUT);
+    }
+
+    /// 主机端口提取（用于 TCP 探测）：默认端口、显式端口、IPv6 字面量。
+    #[test]
+    fn host_port_parsing() {
+        assert_eq!(
+            host_port_of("https://p.sc8.fun/store/agents/catalog.json").as_deref(),
+            Some("p.sc8.fun:443")
+        );
+        assert_eq!(
+            host_port_of("https://p.sc8.fun:8443/x?y=1").as_deref(),
+            Some("p.sc8.fun:8443")
+        );
+        assert_eq!(
+            host_port_of("http://127.0.0.1:5502/store/agents/catalog.json").as_deref(),
+            Some("127.0.0.1:5502")
+        );
+        assert_eq!(
+            host_port_of("https://[::1]/a").as_deref(),
+            Some("[::1]:443")
+        );
+        assert_eq!(
+            host_port_of("https://[::1]:9443/a").as_deref(),
+            Some("[::1]:9443")
+        );
+        assert_eq!(host_port_of("not-a-url"), None);
+    }
+
+    /// 链路诊断文案：能连上 → 「可通/重试有效」；端口关闭 → 「连不上/重试无用」。
+    #[test]
+    fn probe_hint_distinguishes_reachable_and_dead() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let up = format!("http://127.0.0.1:{port}/x");
+        let hint = probe_hint(&up);
+        assert!(hint.contains("可通"), "监听中的端口应判为可通：{hint}");
+
+        // 关掉监听后再探（Windows 上 RST 立刻返回，不会卡）
+        drop(listener);
+        let down = format!("http://127.0.0.1:{port}/x");
+        let hint = probe_hint(&down);
+        assert!(
+            hint.contains("连不上") && hint.contains("重试无用"),
+            "已关闭端口应判为不通且提示重试无用：{hint}"
+        );
+        assert!(!retryable_transport_error(&format!("下载失败：x{hint}")));
     }
 
     #[test]

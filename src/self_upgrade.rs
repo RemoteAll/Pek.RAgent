@@ -15,7 +15,7 @@
 //!   不再重复下载完整包（发布源/本机环境有问题时，避免每轮白拉 10MB）。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -121,6 +121,15 @@ static LAST_CHECK: Mutex<Option<UpgradeStatus>> = Mutex::new(None);
 static LAST_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
 static CHECKING: AtomicBool = AtomicBool::new(false);
 
+/// 连续失败次数（>0 时把「下次检查」提前，不必干等配置间隔）。
+static FAIL_STREAK: AtomicU32 = AtomicU32::new(0);
+
+/// 失败后的重试间隔（秒）。
+///
+/// 境外链路偶发超时很常见（2026-12-08 实测发行源首字节 16s），按配置间隔 60 分钟再试太迟；
+/// 也不能太密（单次尝试光重试就可能花 4 分钟）—— 取 15 分钟。
+const FAIL_RETRY_SECS: u64 = 900;
+
 /// 最近一次检查状态快照。
 pub fn status() -> Option<UpgradeStatus> {
     LAST_CHECK.lock().unwrap().clone()
@@ -140,7 +149,13 @@ fn due(cfg: &AgentConfig, force: bool) -> bool {
         return true;
     }
     let minutes = u64::from(cfg.auto_upgrade_interval_minutes.clamp(5, 1440));
-    let interval = Duration::from_secs(minutes * 60);
+    let normal = Duration::from_secs(minutes * 60);
+    // 上次失败：按 [`FAIL_RETRY_SECS`] 重试（但不长于配置间隔；配置成 5 分钟时就按 5 分钟）
+    let interval = if FAIL_STREAK.load(Ordering::Relaxed) > 0 {
+        Duration::from_secs(FAIL_RETRY_SECS.min(normal.as_secs()))
+    } else {
+        normal
+    };
     !matches!(*LAST_ATTEMPT.lock().unwrap(), Some(t) if t.elapsed() < interval)
 }
 
@@ -161,6 +176,7 @@ pub fn trigger(cfg: AgentConfig, force: bool) -> bool {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let status = match &result {
             Ok(outcome) => {
+                FAIL_STREAK.store(0, Ordering::Relaxed);
                 if outcome.staged {
                     util::log_format(
                         "自动升级：{}（当前 {}），已写入待应用文件，将自动完成替换重启",
@@ -176,10 +192,17 @@ pub fn trigger(cfg: AgentConfig, force: bool) -> bool {
                 }
             }
             Err(e) => {
-                util::log_format("自动升级检查失败：{}", &[e]);
+                let streak = FAIL_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
+                util::log_format(
+                    "自动升级检查失败（连续 {} 次，{} 分钟后重试）：{}",
+                    &[&streak.to_string(), &(FAIL_RETRY_SECS / 60).to_string(), e],
+                );
                 UpgradeStatus {
                     checked_at: now,
-                    message: format!("检查失败：{e}"),
+                    message: format!(
+                        "检查失败：{e}（{} 分钟后自动重试）",
+                        FAIL_RETRY_SECS / 60
+                    ),
                     latest: String::new(),
                 }
             }
@@ -402,8 +425,11 @@ fn is_executable(data: &[u8]) -> bool {
 const RESUME_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 /// 连续多少次无进展就放弃（完全停滞 → 不再白等）。
 const RESUME_STALL_RETRIES: u32 = 3;
-/// 单轮下载的总时长上限（30 分钟；≈11 KB/s 也能下完 20 MB）。
-const RESUME_TOTAL_DEADLINE: Duration = Duration::from_secs(1800);
+/// 单轮下载的总时长上限（60 分钟；≈6 KB/s 也能下完 20 MB）。
+///
+/// 境外极慢链路（用户实测“整个包上传都耍几分钟”）下，30 分钟的预算会不够；
+/// 单段 60s 超时就换请求续传，只要还有速度就能续到尾。
+const RESUME_TOTAL_DEADLINE: Duration = Duration::from_secs(3600);
 
 /// 已写字节数（文件不存在 = 0）。
 fn part_len(part: &Path) -> u64 {
@@ -413,9 +439,12 @@ fn part_len(part: &Path) -> u64 {
 /// 取远端总大小：`Range: bytes=0-0` → 206 + `Content-Range: bytes 0-0/TOTAL`。
 ///
 /// 返回 `None` 表示服务器不支持 Range（回退整体下载）。
+/// 超时用小文件档（120s）：这一步只是试探性小请求，但**境外链路冷启动首字节可达十几秒**
+/// （2026-12-08 实测 16.27s），若这里 30s 超时被判成「不支持 Range」，
+/// 就会退化成一次性整体下载，反而丢掉断点续传能力。
 fn remote_total(url: &str, ua: &str) -> Option<u64> {
     let opts = dhrust::net::http_client::HttpClientOptions {
-        timeout: Duration::from_secs(30),
+        timeout: crate::plugins::SMALL_FETCH_TIMEOUT,
         ..Default::default()
     };
     let resp = dhrust::net::http_client::blocking_request_offthread_with(
@@ -607,6 +636,10 @@ fn write_staged(staged: &std::path::Path, data: &[u8], version: &str, sha: &str)
 mod tests {
     use super::*;
 
+    /// 串行锁：`due()` 读写全局静态（`LAST_ATTEMPT` / `FAIL_STREAK`），
+    /// 并发跑两个用例会互相干扰（会出现「刚设成 now 就被别人清掉」的假失败）。
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn platform_mapping_is_known() {
         // 测试运行平台应能映射（本机为 win-x64 / linux-x64 等已知组合）
@@ -615,6 +648,8 @@ mod tests {
 
     #[test]
     fn due_respects_interval_and_force() {
+        // due() 读写全局静态（LAST_ATTEMPT / FAIL_STREAK），与下面那个用例串行，避免互相干扰
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = AgentConfig {
             auto_upgrade_url: String::new(),
             ..AgentConfig::default()
@@ -628,6 +663,34 @@ mod tests {
         assert!(!due(&cfg, false));
         assert!(due(&cfg, true));
         *LAST_ATTEMPT.lock().unwrap() = None;
+    }
+
+    /// 失败后重试间隔：配置 60 分钟时缩短为 [`FAIL_RETRY_SECS`]（不再干等一小时）；
+    /// 成功清空连续失败计数后回到正常间隔。
+    #[test]
+    fn failure_shortens_next_check_interval() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = AgentConfig {
+            auto_upgrade_url: "https://x.example/catalog.json".to_string(),
+            auto_upgrade_interval_minutes: 60,
+            ..AgentConfig::default()
+        };
+        FAIL_STREAK.store(0, Ordering::Relaxed);
+        *LAST_ATTEMPT.lock().unwrap() = Some(Instant::now() - Duration::from_secs(FAIL_RETRY_SECS + 1));
+        // 无失败：60 分钟内不算到点
+        assert!(!due(&cfg, false));
+        // 有失败：超过 FAIL_RETRY_SECS 就算到点
+        FAIL_STREAK.store(2, Ordering::Relaxed);
+        assert!(due(&cfg, false));
+        // 把配置间隔调到 5 分钟（< FAIL_RETRY_SECS）时按 5 分钟走
+        let short = AgentConfig {
+            auto_upgrade_interval_minutes: 5,
+            ..cfg
+        };
+        *LAST_ATTEMPT.lock().unwrap() = Some(Instant::now() - Duration::from_secs(301));
+        assert!(due(&short, false));
+        *LAST_ATTEMPT.lock().unwrap() = None;
+        FAIL_STREAK.store(0, Ordering::Relaxed);
     }
 
     #[test]

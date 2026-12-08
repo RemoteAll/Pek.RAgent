@@ -115,6 +115,7 @@ pub fn run(args: &[String], base: &Path) -> i32 {
         "update" => cmd_update(base, args),
         "ipdbstatus" | "ipdb" => cmd_ipdb_status(base),
         "ipdbrefresh" => cmd_ipdb_refresh(base),
+        "netdiag" | "diag" => cmd_netdiag(base, args),
         "ensure-running" => cmd_ensure_running(base),
         _ => {
             if cmd.ends_with(".zip")
@@ -344,6 +345,31 @@ fn cmd_svc_ctl(base: &Path, op: SvcOp) -> i32 {
 
 /// 影子自检：供升级管线从影子位置验证新版程序可用（不启动服务、不绑定端口）。
 ///
+/// `-NetDiag [url]`：链路自检（DNS → TCP → HTTPS 逐段计时 + 结论）。
+///
+/// **必须在目标节点本机跑**：境外节点访问发行源的跨境链路与开发机完全不同，
+/// 在别处测出来很快不代表节点上也快。不给 `url` 时用配置里的 `AutoUpgradeUrl`。
+fn cmd_netdiag(base: &Path, args: &[String]) -> i32 {
+    let cfg = AgentConfig::load(base);
+    let url = args
+        .iter()
+        .skip(1)
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty() && !s.starts_with('-'))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| cfg.auto_upgrade_url.trim().to_string());
+    if url.is_empty() {
+        println!("用法：pek-ragent -netdiag <https://…/catalog.json>");
+        println!("（不给地址时用配置 Config/StarAgent.config 的 AutoUpgradeUrl）");
+        return 2;
+    }
+    println!(
+        "{}",
+        crate::plugins::diagnose_link(&url, std::time::Duration::from_secs(120))
+    );
+    0
+}
+
 /// `-IpdbStatus`：查看 IP 库镜像状态（无面板的无头服务器用）。
 fn cmd_ipdb_status(base: &Path) -> i32 {
     let cfg = AgentConfig::load(base);
@@ -1451,6 +1477,8 @@ fn print_help() {
 IP 库镜像（/ipdb；供本机 Pek.ZIP 等程序免凭据取数据）：
   pek-ragent -IpdbStatus            查看镜像开关/源/授权 installId/缓存清单与最近告警
   pek-ragent -IpdbRefresh           立即刷新一次（无面板的无头服务器用；需先开 IpdbMirrorEnabled）
+  pek-ragent -NetDiag [url]         链路自检：DNS / TCP / HTTPS 逐段耗时与结论
+                                    （**在目标节点本机跑**；不给 url 时用配置的 AutoUpgradeUrl）
   pek-ragent -help                  显示本帮助
 配置文件：Config/StarAgent.config（XML，与 C# StarAgent 同格式互通）
 本地控制接口：http://127.0.0.1:5501（默认端口；RestartService / StartService / StopService 等，兼容 DHDeploy）
