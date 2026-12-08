@@ -579,6 +579,147 @@ fn deploy_staged(
     })
 }
 
+/// 从本机目录安装子服务：**目录即运行目录**（不复制程序文件）。
+///
+/// 与 [`deploy_bytes`]（上传包安装）的分工：包安装会把包内文件复制到
+/// `{base}/../apps/{名称}` 再运行；本函数用于「程序已经在机器上」（客户自己放的、
+/// 或由别的安装器装的），星尘只负责**识别主程序 → 注册子服务 →（可选）拉起**。
+///
+/// - `dir`：程序所在目录（绝对路径；相对路径由调用方按基础目录解析）；
+/// - `name_hint`：服务名提示，留空取主程序名；同时作为主程序探测名（目录里有多个可执行文件时用它点名）；
+/// - `auto_start`：新建时是否立即启动（已有同名服务沿用原启用状态）。
+///
+/// **运行方式固定为影子模式**（与包安装、自升级一致，不回退标准模式）：主程序被复制到
+/// `{目录}/../shadow/{名称}-{md5前8位}` 运行，源文件不被占用——覆盖源程序即自动升级
+/// （5 秒检测 → 重建影子 → 重启）；配置/数据/日志始终落在原目录。
+/// 影子只复制**主程序单文件**：带同目录依赖（DLL / JAR 旁文件 / runtimeconfig）的程序，
+/// 装好后需把该服务模式改为 `Standard`（与 README 3.3「C# 框架依赖包」同一口径）。
+///
+/// 安全边界：拒绝根目录/盘符根、星尘自身目录及其上级、星尘影子目录；
+/// 同名服务已存在且工作目录不同时直接报错（避免误改别人的应用）。
+pub fn install_from_dir(
+    manager: &AppManager,
+    dir: &Path,
+    name_hint: Option<&str>,
+    auto_start: bool,
+) -> Result<Deployed, String> {
+    let base = manager.base().to_path_buf();
+    let dir = crate::util::lexical_normalize(dir);
+    validate_install_dir(&base, &dir)?;
+
+    // 探测名：显式名称 > 目录名（与包安装「包文件名」同位）
+    let probe = name_hint
+        .map(sanitize_name)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            dir.file_name()
+                .map(|n| sanitize_name(&n.to_string_lossy()))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    let rel = find_program(&dir, &probe)?;
+    let program = dir.join(&rel);
+    ensure_platform(&program)?;
+
+    let name = name_hint
+        .map(sanitize_name)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sanitize_name(&program_stem(&rel)));
+    if name.is_empty() {
+        return Err("无法推导服务名称，请填写名称".to_string());
+    }
+
+    let existing = manager.config().find_app(&name).cloned();
+    if let Some(e) = &existing {
+        let same_dir = e
+            .working_directory
+            .as_deref()
+            .map(|w| crate::util::lexical_normalize(&crate::util::resolve(&base, w)))
+            .map(|p| p == dir)
+            .unwrap_or(false);
+        if !same_dir {
+            return Err(format!(
+                "已存在同名服务「{name}」（工作目录 {}）；请换一个名称，或先删除该服务再安装",
+                e.working_directory
+                    .clone()
+                    .unwrap_or_else(|| "未配置".to_string())
+            ));
+        }
+    }
+
+    let mut app = existing.clone().unwrap_or_else(|| AppConfig {
+        name: name.clone(),
+        reload_on_change: true,
+        ..Default::default()
+    });
+    app.name = name.clone();
+    app.working_directory = Some(dir.display().to_string());
+    app.file_name = program.display().to_string();
+    // 硬规则：一律影子模式（用户口径「也要以影子的方式运行，这条不会改变」）
+    app.mode = "shadow".to_string();
+    // 启用：已有服务沿用原状态（升级不该改变启停策略）；新建按「安装后是否启动」
+    app.enable = existing.as_ref().map(|e| e.enable).unwrap_or(auto_start);
+
+    let was_running = manager
+        .find_runtime(&name)
+        .map(|rt| rt.status().running)
+        .unwrap_or(false);
+
+    manager.upsert_app(app);
+    util::log_format(
+        "从目录安装应用{}{} → {}（工作目录 {}，影子运行）",
+        &[
+            if existing.is_some() { "（更新）" } else { "（新增）" },
+            name.as_str(),
+            program.display().to_string().as_str(),
+            dir.display().to_string().as_str(),
+        ],
+    );
+
+    let mut started = false;
+    if was_running {
+        match manager.restart_app(&name, "从目录重新安装") {
+            Ok(_) => started = true,
+            Err(e) => util::log_error(&format!("应用[{name}]安装后重启失败：{e}")),
+        }
+    } else if auto_start {
+        match manager.start_app(&name) {
+            Ok(_) => started = true,
+            Err(e) => util::log_error(&format!("应用[{name}]安装后启动失败：{e}")),
+        }
+    }
+
+    Ok(Deployed {
+        name,
+        program,
+        work_dir: dir,
+        files: 0,
+        updated: existing.is_some(),
+        started,
+    })
+}
+
+/// 目录安装的边界检查（根/盘符根、星尘自身目录及其上级、影子目录一律拒绝）。
+fn validate_install_dir(base: &Path, dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("安装目录不存在或不是目录：{}", dir.display()));
+    }
+    if dir.parent().is_none() {
+        return Err("安装目录不能是根目录/盘符根".to_string());
+    }
+    if dhrust::io::is_shadow_dir(dir) {
+        return Err("安装目录不能是星尘的影子目录（重启即换名并删除）".to_string());
+    }
+    let base = crate::util::lexical_normalize(base);
+    if dir == base || base.starts_with(dir) {
+        return Err(format!(
+            "安装目录不能是星尘自身目录或其上级：{}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// 解压 tar.gz（防路径穿越/链接逃逸/zip bomb；Unix 下保留可执行位）。
 fn extract_tar_gz(pkg: &Path, target: &Path) -> Result<usize, String> {
     let file = fs::File::open(pkg).map_err(|e| format!("打开压缩包失败：{e}"))?;
@@ -1221,6 +1362,73 @@ mod tests {
         assert!(out2.updated);
         let app2 = manager.config().find_app("demo-app").cloned().unwrap();
         assert_eq!(app2.arguments.as_deref(), Some("--print-table"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 从本机目录安装：目录即运行目录（不复制文件），同名不同目录要拒绝。
+    #[test]
+    fn install_from_dir_registers_existing_directory() {
+        use crate::config::AgentConfig;
+
+        let tmp = temp_dir("install-dir");
+        let base = tmp.join("agent");
+        std::fs::create_dir_all(base.join("Config")).unwrap();
+        let manager = AppManager::new(&base, AgentConfig::default());
+
+        let write_program = |dir: &Path, stem: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            #[cfg(windows)]
+            {
+                std::fs::write(dir.join(format!("{stem}.exe")), b"MZ\x90\x00").unwrap();
+            }
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let p = dir.join(stem);
+                std::fs::write(&p, b"\x7FELF\x02\x01\x01").unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+
+        let app_dir = tmp.join("demo-install");
+        write_program(&app_dir, "demo-install");
+        let out = install_from_dir(&manager, &app_dir, None, false).unwrap();
+        assert_eq!(out.name, "demo-install");
+        assert!(!out.updated);
+        assert!(!out.started);
+        assert_eq!(out.work_dir, crate::util::lexical_normalize(&app_dir));
+        let app = manager
+            .config()
+            .find_app("demo-install")
+            .cloned()
+            .expect("配置应已注册");
+        assert_eq!(app.mode, "shadow", "目录安装固定影子运行");
+        assert_eq!(app.file_name, out.program.display().to_string());
+        assert_eq!(
+            crate::util::lexical_normalize(Path::new(&app.file_name)),
+            out.program
+        );
+
+        // 同名服务已存在但指向别的目录 → 拒绝（避免误改别人的应用）
+        let other = tmp.join("other-install");
+        write_program(&other, "other-install");
+        let err =
+            install_from_dir(&manager, &other, Some("demo-install"), false).unwrap_err();
+        assert!(err.contains("已存在同名服务"), "实际：{err}");
+
+        // 同名同目录 → 更新而非新增
+        let out2 = install_from_dir(&manager, &app_dir, Some("demo-install"), false).unwrap();
+        assert!(out2.updated);
+        assert_eq!(
+            manager.config().find_app("demo-install").unwrap().mode,
+            "shadow"
+        );
+
+        // 边界：根目录/盘符根、星尘自身目录
+        #[cfg(unix)]
+        assert!(install_from_dir(&manager, Path::new("/"), None, false).is_err());
+        assert!(install_from_dir(&manager, &base, None, false).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

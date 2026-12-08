@@ -157,7 +157,10 @@ sudo /www/Agent/pek-ragent -update /tmp/pek-ragent-new    # 升级 + 重启服�
 
 **主路径：Web 面板**——「子服务」页「📦 上传应用包」或直接把 `.zip` / `.tar.gz` 拖进页面，
 服务端自动解压、识别主程序、落工作目录并按影子模式注册启动；**包内不需要任何安装脚本**，
-升级=重复上传同名包。C# 框架依赖包请用自包含单文件发布，或装完把该服务模式改为 `Standard`。
+升级=重复上传同名包。程序**已经在机器上**（客户自己放的、别的安装器装的）时，用「📁 从目录安装」：
+填程序目录（可选服务名）即可——星尘识别主程序后**同样以影子模式运行**（副本在
+`{目录}/../shadow/` 下跑，不占用源文件，覆盖源程序即升级），配置/数据/日志仍在原目录。
+C# 框架依赖包请用自包含单文件发布，或装完把该服务模式改为 `Standard`。
 
 **权限分工**：管理员可自行 SSH 安装（`install-app.sh`），也可用面板；**其他使用者只给 Web 面板**
 （不提供 SSH）。Web 在线终端对这些人同样受控：每条完整命令写入审计，危险命令默认二次确认
@@ -508,7 +511,7 @@ curl 'http://127.0.0.1:5501/RestartService?serviceName=webapp'
 
 - **登录**：默认 `admin` / `admin`（配置项 `WebUserName` / `WebPassword`，面板「用户」页可在线管理内置管理员用户名与密码）；鉴权级别 `WebAuthLevel`（默认 `LocalOnly`：本机免登录、远程需登录；`Full` 全部需登录；`None` 不鉴权）；**登录会话默认保持 12 小时（`WebSessionHours`，滑动续期）且落盘，重启/升级不掉登录**；**密码不明文上网络**（`GET /api/loginChallenge` 下发一次性 nonce + 盐，前端本地算 `SHA-256(nonce:SHA-256(salt:password))` 提交，nonce 用完即废、2 分钟过期；旧版明文口令仍兼容）；登录爆破防护：每 IP 5 次失败封禁 5 分钟（窗口 15 分钟）；改密码或「退出所有设备」立即注销其它会话；
 - **状态**：服务运行时长/进程信息（PID、端口、进程内存）；资源监控（**整机视角**，口径与宝塔一致，顺序：负载 → CPU → 内存 → 磁盘）：负载（**仅 Linux**：1/5/15 分钟，Windows 不显示；百分比 = 1 分钟均值 /（核数 × 2），对齐宝塔）、CPU 使用率+核数（`busy/(busy+idle+iowait)`，按请求间隔差分采样，不阻塞请求）、内存已用/总量（**已用 = 总 − MemFree − Buffers − Cached − SReclaimable**，缓存不计入已用，同 psutil/宝塔）、磁盘（**全部磁盘各自用量**；过滤 /boot、/boot/efi 与 tmpfs/overlay/squashfs/snap 等虚拟文件系统，对齐 DHDeploy `IsTemporaryVolume`）；**流量与磁盘 IO 趋势图**（对齐宝塔：双页签 + 统计块 + 平滑双曲线，近 3 分钟每 3 秒采样；流量=上行/下行/总发送/总接收，磁盘=读取/写入/每秒读写/IO 延迟）；TCP 连接数；机器 GUID、主机运行时长、本机详情（CPU 型号/内存/磁盘分区/网卡/**进程 Top 20**）/；
-- **子服务**：列表（含运行状态）、启动/停止/重启、添加/编辑/删除（写回 `Config/StarAgent.config`）；**一键部署应用包**——「📦 上传应用包」按钮或**直接把发布包拖进页面**（`.zip` / `.tar.gz` / `.tgz`），服务端自动解压（兼容根级与顶层目录两种包布局）、识别主程序（命名匹配 / 唯一 exe / runtimeconfig 配套 dll / jar / 可执行位）、按名称推导服务名（可用包内主程序名，如 `dhdeploy-agent-rust`），落盘到 `../apps/{名称}` 并按**影子模式**注册与启动；升级=重复上传新包（同名自动更新并重启，旧影子目录自动清理）；跨平台包会被识别拒绝（Windows 传了 Linux 包等）；**🔄 迁移 C# 星尘**——扫描 C# 版配置并一键导入子服务（同时经 C# 本机 UDP RPC 停其子服务、停/禁用 C# 星尘服务，相对路径按 C# 安装目录绝对化）；手动填写文件名/参数/工作目录的方式仍保留（「➕ 添加服务」）；
+- **子服务**：列表（含运行状态）、启动/停止/重启、添加/编辑/删除（写回 `Config/StarAgent.config`）；**一键部署应用包**——「📦 上传应用包」按钮或**直接把发布包拖进页面**（`.zip` / `.tar.gz` / `.tgz`），服务端自动解压（兼容根级与顶层目录两种包布局）、识别主程序（命名匹配 / 唯一 exe / runtimeconfig 配套 dll / jar / 可执行位）、按名称推导服务名（可用包内主程序名，如 `dhdeploy-agent-rust`），落盘到 `../apps/{名称}` 并按**影子模式**注册与启动；升级=重复上传新包（同名自动更新并重启，旧影子目录自动清理）；跨平台包会被识别拒绝（Windows 传了 Linux 包等）；**� 从目录安装**——程序已在机器上时，填程序目录（服务名可留空，自动取主程序名）即可：识别主程序后把该目录作为工作目录注册子服务，**固定影子模式**运行（主程序副本在 `{目录}/../shadow/` 下，源文件不被占用，覆盖源程序即升级；配置/数据/日志仍在原目录）；同名服务指向其它目录时拒绝；**�🔄 迁移 C# 星尘**——扫描 C# 版配置并一键导入子服务（同时经 C# 本机 UDP RPC 停其子服务、停/禁用 C# 星尘服务，相对路径按 C# 安装目录绝对化）；手动填写文件名/参数/工作目录的方式仍保留（「➕ 添加服务」）；
 - **控制**：启停重启代理服务自身（分离进程延迟 2 秒执行 `sc stop/start` 或 `systemctl restart`）、释放内存（Windows 回收工作集）；
 - **配置**：页内三个**子页签**（URL hash `#config` / `#config.star` / `#config.security`，兼容旧 `#starconfig`、`#security` 书签）——**⚙ Agent 配置**（面板与守护参数在线更新，部分需重启服务后生效；插件源/自动升级/平台接入令牌等安全项仅支持配置文件修改）、**🌐 星尘设置**（`Server` / `LocalPort` / `Project` / `StartupHook` / `Delay` 分组维护）、**🛡 安全**（Web 应用防火墙 WAF 在线开关与参考配置；权限跟随 `control`，保存后立即生效）；子页标签按权限显隐；
 - **日志**：页内两个**子页签**（交互对齐流量页）——**📋 系统日志**（`Log/` 目录文件列表与尾部内容查看，支持行数/文件/级别过滤）与 **📜 操作日志**（审计查询，见下）；子页标签按权限显隐（URL hash `#logs` / `#logs.audit`，兼容旧 `#audit` 书签）；
@@ -551,6 +554,7 @@ access_log /www/wwwlogs/example.com.log agent_bw;
 | `GET /star/services`、`POST /star/startService`、`POST /star/stopService`、`POST /star/restartService` | 子服务列表与操作 |
 | `POST /star/addService`、`POST /star/removeService` | 子服务新增/更新与删除（持久化到配置） |
 | `POST /star/appDeploy` | 应用包一键部署（请求体=包内容；查询参数 `fileName` 包名、`name` 服务名（留空自动识别）、`arguments` 启动参数、`autoStart=1/0`）：自动解压 `.zip`/`.tar.gz`、识别主程序、写入工作目录并注册子服务 |
+| `POST /star/appInstall` | 从本机目录安装（JSON `{"dir","name?","autoStart?"}`）：识别目录内主程序，把该目录作为工作目录注册子服务，**固定影子模式**（`{目录}/../shadow/` 下运行主程序副本）；同名服务指向其它目录时拒绝 |
 | `GET /star/starAgentScan` | 扫描 C# 版星尘（`?dir=` 安装目录，留空自动探测）：返回子服务清单、C# 服务已安装/运行状态；未找到时 `found=false` + 常见路径候选 |
 | `POST /star/starAgentMigrate` | 从 C# 星尘一键迁移（`?dir=&names=&stopApps=&stopService=&disableService=&startApps=`）：停 C# 子服务 → 停/禁用 C# 星尘服务 → 导入配置（相对路径绝对化）→ 启动 |
 | `GET /star/getStarConfig`、`POST /star/updateStarConfig` | 星尘配置读取/更新 |

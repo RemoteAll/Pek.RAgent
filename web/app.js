@@ -1539,7 +1539,7 @@ function renderServices(){
  if(canView('services')&&d){
  const svcs=d.services||[];
  html+=`<div class="glass-card card"><div class="flex-between mb-16"><h2>📦 子服务管理</h2><span style="font-size:12px;color:var(--text-tertiary)">运行 ${d.running||0} / 总计 ${d.total||0}</span></div>`;
- html+=`<div class="mb-12 form-inline"><button class="btn btn-primary btn-sm" onclick="showAddService()">➕ 添加服务</button><button class="btn btn-secondary btn-sm" style="margin-left:8px" onclick="showAppPkgForm()">📦 上传应用包</button><button class="btn btn-secondary btn-sm" style="margin-left:8px" onclick="showMigrateForm()">🔄 迁移 C# 星尘</button></div>`;
+ html+=`<div class="mb-12 form-inline"><button class="btn btn-primary btn-sm" onclick="showAddService()">➕ 添加服务</button><button class="btn btn-secondary btn-sm" style="margin-left:8px" onclick="showAppPkgForm()">📦 上传应用包</button><button class="btn btn-secondary btn-sm" style="margin-left:8px" onclick="showAppInstallForm()">📁 从目录安装</button><button class="btn btn-secondary btn-sm" style="margin-left:8px" onclick="showMigrateForm()">🔄 迁移 C# 星尘</button></div>`;
  if(_mgHint)html+=`<div class="mb-12" style="border-left:3px solid var(--orange);background:rgba(255,153,0,.08);padding:10px 12px;border-radius:8px;display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap">
   <div style="font-size:12.5px">🔄 检测到 C# 版星尘：<code>${esc(_mgHint.dir)}</code> · 服务 <b>${esc(_mgHint.serviceName)}</b>（${_mgHint.serviceRunning?'运行中':'已停止'}）· ${(_mgHint.apps||[]).length} 个子服务</div>
   <div style="white-space:nowrap"><button class="btn btn-primary btn-sm" onclick="showMigrateForm('${escAttr(_mgHint.dir)}')">一键迁移</button>
@@ -1695,6 +1695,33 @@ function apDeploy(){
  };
  xhr.onerror=()=>showToast('部署失败：网络错误','error');
  xhr.send(f);
+}
+
+/* ── 从本机目录安装子服务（程序已在机器上：只识别主程序 + 注册 + 启动） ── */
+function showAppInstallForm(){
+ const html=`<div class="form-group"><label>程序目录 *</label>
+  <input type="text" id="ai-dir" placeholder="例：/www/wwwroot/app 或 D:\\apps\\app" oninput="aiDirChanged()">
+  <div class="text-muted" style="font-size:11px;margin-top:4px">星尘不在该目录内复制文件，直接以它作为工作目录运行；须包含可执行文件（支持多层子目录）。</div></div>
+ <div class="form-group"><label>服务名称</label><input type="text" id="ai-name" placeholder="留空自动取主程序名"></div>
+ <div class="form-group"><label class="toggle"><input type="checkbox" id="ai-autostart" checked><span class="track"><span class="thumb"></span></span></label><div style="font-size:12px;color:var(--text-tertiary)">安装后立即启动（已运行的同名服务会重启）</div></div>
+ <div class="text-muted" style="font-size:11px" id="ai-hint">固定影子模式运行：主程序副本在 <code>{目录}/../shadow/</code> 下跑，源文件不被占用，覆盖源程序即自动升级；配置/数据/日志仍在原目录。名称同时用作主程序探测名（目录里有多个可执行文件时填对名称可避免选错）。</div>`;
+ showModal('从目录安装子服务',html,'安装',()=>appInstall());
+}
+function aiDirChanged(){
+ const d=($('ai-dir')?.value||'').trim().replace(/[\\/]+$/,'');
+ const n=$('ai-name');
+ if(n&&!n.value){const base=d.split(/[\\/]/).pop()||'';n.placeholder=base?('留空自动取主程序名（当前目录名：'+base+'）'):'留空自动取主程序名'}
+}
+async function appInstall(){
+ const dir=($('ai-dir')?.value||'').trim();
+ if(!dir){showToast('请填写程序目录','error');return}
+ const name=($('ai-name')?.value||'').trim();
+ const autoStart=!!($('ai-autostart')?.checked);
+ try{
+  const j=await api('/star/appInstall',{method:'POST',body:JSON.stringify({dir,name,autoStart})});
+  if(j.code!==0){showToast(j.message||'安装失败','error');return}
+  showToast(j.message||'安装完成','success');loadServices();
+ }catch(e){showToast('安装失败：网络错误','error')}
 }
 
 /* ── 从 C# 版星尘迁移（面板一键；无需 SSH） ──

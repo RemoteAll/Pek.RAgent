@@ -4,7 +4,7 @@
 //! - `/api/*`：login / logout / status / control / freeMemory / configMetadata /
 //!   updateConfig / changePassword / logs / logFiles / health / watchdog / syncTime
 //! - `/star/*`：services / startService / stopService / restartService / addService /
-//!   removeService / appDeploy / starAgentScan / starAgentMigrate / getStarConfig /
+//!   removeService / appDeploy / appInstall / starAgentScan / starAgentMigrate / getStarConfig /
 //!   updateStarConfig / machine / webTraffic / portTraffic /
 //!   trafficHistory / getProcessList / dbInfo / dbConnections / dbQuery / dbExec / dbBackup / dbRestore /
 //!   dbListBackups / dbCreateBackup / dbDownloadBackup / dbRestoreBackup / dbDeleteBackup /
@@ -701,6 +701,7 @@ const ACTION_TITLES: &[(&str, &str)] = &[
     ("stopService", "停止子服务"),
     ("restartService", "重启子服务"),
     ("addService", "添加/更新子服务"),
+    ("appInstall", "从目录安装子服务"),
     ("appDeploy", "部署应用包"),
     ("starAgentScan", "扫描 C# 星尘"),
     ("starAgentMigrate", "迁移 C# 星尘"),
@@ -912,6 +913,11 @@ pub fn build_star_controller(panel: Arc<WebPanel>) -> Controller {
     controller = controller.post(
         "appDeploy",
         guarded(panel.clone(), PERM_SERVICES, app_deploy),
+    );
+    // 从本机目录安装（程序已存在，只识别主程序 + 注册子服务）
+    controller = controller.post(
+        "appInstall",
+        guarded(panel.clone(), PERM_SERVICES, app_install),
     );
     // C# 版星尘迁移（面板一键；不依赖 SSH）：先 GET 预览，再 POST 执行
     controller = controller.get(
@@ -3160,7 +3166,62 @@ fn app_deploy(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
     }
 }
 
-/// 扫描 C# 版星尘（迁移向导）：`GET /star/starAgentScan?dir=`。
+/// 从本机目录安装子服务：`POST /star/appInstall`，JSON `{"dir","name?","autoStart?"}`。
+///
+/// 用于「程序已经在机器上」的场景：星尘按目录识别主程序，把该目录作为工作目录注册
+/// 子服务并**一律以影子模式运行**（程序副本在 `{目录}/../shadow/` 下跑，源文件可运行中
+/// 覆盖升级）；主程序识别与注册逻辑与上传包安装共用 [`crate::apppkg::install_from_dir`]。
+fn app_install(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
+    if !panel.check_auth(ctx) {
+        return json_error(401, "Unauthorized");
+    }
+    let Some(body) = json_body(ctx) else {
+        return json_error(400, "请求体不是有效 JSON");
+    };
+    let dir = field(&body, "dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if dir.is_empty() {
+        return json_error(400, "请填写程序目录");
+    }
+    let name = field(&body, "name")
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty());
+    let auto_start = field(&body, "autoStart")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let path = crate::util::resolve(panel.base(), &dir);
+    match crate::apppkg::install_from_dir(panel.manager.as_ref(), &path, name, auto_start) {
+        Ok(d) => {
+            let state = if d.started {
+                "已启动".to_string()
+            } else if d.updated {
+                "已更新（未启动）".to_string()
+            } else {
+                "已安装（未启动）".to_string()
+            };
+            json_result(
+                0,
+                &format!("从目录安装完成：{} {state}", d.name),
+                Some(json!({
+                    "name": d.name,
+                    "program": d.program.display().to_string(),
+                    "workingDirectory": d.work_dir.display().to_string(),
+                    "mode": "shadow",
+                    "updated": d.updated,
+                    "started": d.started,
+                })),
+            )
+        }
+        Err(e) => json_error(400, &e),
+    }
+}
+
+/// 扫描 C# 版星尘（迁移向导）：`GET /star/starAgentScan?dir=`.
 ///
 /// 只读解析源配置，返回子服务清单与 C# 服务状态。未找到时仍返回 HTTP 200：
 /// `data.found=false` + `message` 原因 + `data.candidates` 常见安装目录，
@@ -4672,6 +4733,58 @@ mod tests {
         let result = sync_time(
             &panel,
             &context("POST", "/api/syncTime", r#"{"timeMs":12345}"#, Some(&token)),
+        );
+        assert_eq!(body_json(result)["code"], 400);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 从目录安装端点：注册成功、固定影子模式、未认证被拒。
+    #[test]
+    fn install_from_dir_endpoint_registers_shadow_app() {
+        let (panel, dir) = panel_with_default_password();
+        let token = panel.issue_token("admin", "admin").unwrap();
+
+        let app_dir = dir.join("installed").join("demo-dir");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        #[cfg(windows)]
+        std::fs::write(app_dir.join("demo-dir.exe"), b"MZ\x90\x00").unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = app_dir.join("demo-dir");
+            std::fs::write(&p, b"\x7FELF\x02\x01\x01").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let body = format!(
+            r#"{{"dir":{},"autoStart":false}}"#,
+            serde_json::to_string(&app_dir.display().to_string()).unwrap()
+        );
+
+        // 未认证 → 401
+        let result = app_install(&panel, &context("POST", "/star/appInstall", &body, None));
+        assert_eq!(body_json(result)["code"], 401);
+
+        let result = app_install(
+            &panel,
+            &context("POST", "/star/appInstall", &body, Some(&token)),
+        );
+        let json = body_json(result);
+        assert_eq!(json["code"], 0, "安装应成功：{json}");
+        assert_eq!(json["data"]["mode"], "shadow", "固定影子模式");
+        let app = panel
+            .manager
+            .config()
+            .find_app("demo-dir")
+            .cloned()
+            .expect("配置应已注册");
+        assert_eq!(app.mode, "shadow");
+        assert!(!app.enable, "autoStart=false 时不应启用");
+
+        // 空目录参数 → 400
+        let result = app_install(
+            &panel,
+            &context("POST", "/star/appInstall", r#"{"dir":""}"#, Some(&token)),
         );
         assert_eq!(body_json(result)["code"], 400);
 
