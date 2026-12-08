@@ -60,6 +60,10 @@ pub struct Ticket {
     pub prune: bool,
     /// 是否在覆盖前备份部署目录（默认开；失败即中止部署）
     pub backup: bool,
+    /// 平台会话用户名（审计用；旧平台不带 → 空，审计回退为 `direct`）
+    pub user_name: String,
+    /// 平台任务编号（审计/回执用；0 = 未提供）
+    pub job_id: i64,
 }
 
 impl Ticket {
@@ -82,6 +86,8 @@ impl Ticket {
             instance_id: 0,
             prune: false,
             backup: true,
+            user_name: String::new(),
+            job_id: 0,
         }
     }
 }
@@ -201,13 +207,15 @@ pub fn apply(manager: Arc<AppManager>, ctx: Ctx) -> HttpOutcome {
     let _guard = Guard;
 
     crate::util::log_format(
-        "直连部署开始：{} v{}（{}，{} KB，票据 {}…）",
+        "直连部署开始：{} v{}（{}，{} KB，票据 {}…，用户 {}，任务 {}）",
         &[
             &ticket.app_name,
             &ticket.version,
             &ticket.mode,
             &(body.len() / 1024).to_string(),
             &prefix12(&ticket_id),
+            if ticket.user_name.trim().is_empty() { "direct" } else { ticket.user_name.trim() },
+            &ticket.job_id.to_string(),
         ],
     );
     let result = run(&manager, &ticket, body);
@@ -256,7 +264,11 @@ pub fn apply(manager: Arc<AppManager>, ctx: Ctx) -> HttpOutcome {
         manager.base(),
         &crate::audit::AuditEntry {
             category: None,
-            user: "direct".to_string(),
+            user: if ticket.user_name.trim().is_empty() {
+                "direct".to_string()
+            } else {
+                ticket.user_name.clone()
+            },
             ip: "direct".to_string(),
             action: "appDeployDirect".to_string(),
             title: format!("直连部署：{} v{}", ticket.app_name, ticket.version),

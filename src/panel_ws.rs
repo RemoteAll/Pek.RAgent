@@ -491,6 +491,9 @@ fn build_hooks(manager: Arc<AppManager>, session_id: Arc<std::sync::Mutex<String
                     .get("instanceId")
                     .and_then(|x| x.as_i64())
                     .unwrap_or(0);
+                // 审计：平台会话用户 + 任务号（旧平台不带 → 空/0，审计回退 direct）
+                ticket.user_name = s("userName", 50);
+                ticket.job_id = v.get("jobId").and_then(|x| x.as_i64()).unwrap_or(0);
                 if crate::deploy_http::issue(&id, ticket) {
                     util::log_format(
                         "已登记直连部署票据：{} v{}（{}，{}…）",
