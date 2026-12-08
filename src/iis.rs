@@ -11,7 +11,10 @@
 //! 非 Windows / 非 IIS 环境返回空或 `None`，不影响原有进程展示。
 
 pub use dhrust::sys::iis::IisWorker;
-pub use dhrust::sys::iis::{discover_log_sites, enable_sc_bytes, site_states};
+pub use dhrust::sys::iis::{enable_sc_bytes, site_states};
+// 仅 Windows 使用（weblog 的 IIS 日志发现）；Linux 目标下不引用，避免 unused_imports 告警
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub use dhrust::sys::iis::discover_log_sites;
 
 /// 查询指定进程的 IIS 工作进程信息。
 ///
