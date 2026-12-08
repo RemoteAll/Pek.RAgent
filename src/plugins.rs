@@ -370,19 +370,25 @@ pub fn diagnose_link(url: &str, timeout: std::time::Duration) -> String {
 
 
 
+/// 统一停滞阈值：读响应体期间连续这么久收不到**任何字节**才判失败（与文件大小无关）。
+///
+/// 这就是“不管多大文件都同一个标准”：只要还有字节进来就一直跑；
+/// `SMALL_FETCH_TIMEOUT` / `BIG_FETCH_TIMEOUT` 只做“等响应头（首字节）”的预算。
+pub const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// 阻塞下载（**运行时内安全**：库内独立线程 + join，见 `blocking_request_offthread`）。
+///
+/// `timeout` = 等待响应头的预算；传输阶段统一按 [`STALL_TIMEOUT`] 判停滞（不按总时长判死）。
 fn fetch_blocking_with(
     url: &str,
     timeout: std::time::Duration,
 ) -> Result<dhrust::net::http_client::HttpResponse, String> {
     let ua = util::user_agent();
-    dhrust::net::http_client::blocking_request_offthread(
-        "GET",
+    dhrust::net::http_client::blocking_get_stall(
         url,
         &[("User-Agent", ua.as_str())],
-        None,
-        Vec::new(),
         timeout,
+        STALL_TIMEOUT,
     )
     .map_err(|e| {
         let detail = if e.0.contains("超时") {

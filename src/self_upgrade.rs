@@ -450,17 +450,11 @@ fn part_len(part: &Path) -> u64 {
 /// （2026-12-08 实测 16.27s），若这里 30s 超时被判成「不支持 Range」，
 /// 就会退化成一次性整体下载，反而丢掉断点续传能力。
 fn remote_total(url: &str, ua: &str) -> Option<u64> {
-    let opts = dhrust::net::http_client::HttpClientOptions {
-        timeout: crate::plugins::SMALL_FETCH_TIMEOUT,
-        ..Default::default()
-    };
-    let resp = dhrust::net::http_client::blocking_request_offthread_with(
-        "GET",
+    let resp = dhrust::net::http_client::blocking_get_stall(
         url,
         &[("User-Agent", ua), ("Range", "bytes=0-0")],
-        None,
-        Vec::new(),
-        opts,
+        crate::plugins::SMALL_FETCH_TIMEOUT,
+        crate::plugins::STALL_TIMEOUT,
     )
     .ok()?;
     if resp.status != 206 {
@@ -509,15 +503,17 @@ fn download_resume(url: &str, max: usize, dest: &Path) -> Result<Vec<u8>, String
             ));
         }
         let opts = dhrust::net::http_client::HttpClientOptions {
-            timeout: RESUME_CHUNK_TIMEOUT,
+            // 等响应头的预算；之后按「停滞」续传（只要还有字节进来就一直下）
+            timeout: crate::plugins::SMALL_FETCH_TIMEOUT,
             ..Default::default()
         };
-        let res = dhrust::net::http_client::blocking_download_to_file_at(
+        let res = dhrust::net::http_client::blocking_download_to_file_at_stall(
             url,
             &[("User-Agent", ua.as_str())],
             &opts,
             &part,
             offset,
+            crate::plugins::STALL_TIMEOUT,
         );
         let now = part_len(&part);
         if now > offset {
