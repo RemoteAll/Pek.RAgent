@@ -9,6 +9,8 @@ Pek.RAgent 一键发布打包（Windows 主机）
 
 用法：
   powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
+  多目标必须用 -Command（-File 模式下逗号不解析为数组，会报 ValidateSet 失败）：
+  powershell -ExecutionPolicy Bypass -Command "& 'scripts\build-release.ps1' -Targets windows,linux -Bump"
   可选参数：
     -Targets 默认 all；可多选：-Targets linux,linux-arm64
               all = windows + linux(x86_64) + linux-arm64(aarch64) + linux-riscv64 + linux-loongarch64
