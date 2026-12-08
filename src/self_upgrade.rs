@@ -421,8 +421,6 @@ fn is_executable(data: &[u8]) -> bool {
     data.starts_with(b"\x7FELF") || (data.len() > 2 && &data[..2] == b"MZ")
 }
 
-/// 单次 Range 请求的超时（每下满这么久就换一次请求，已下字节保留）。
-const RESUME_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 /// 连续多少次无进展就放弃（完全停滞 → 不再白等）。
 const RESUME_STALL_RETRIES: u32 = 3;
 /// 安全阀：单轮下载最长 12 小时。
@@ -473,9 +471,10 @@ fn remote_total(url: &str, ua: &str) -> Option<u64> {
 ///
 /// 为什么要它：完整包 20 MB 左右，境内/境外链路经常“下到一半断掉”或整体超时，
 /// 一次性下载失败就得从 0 开始（旧实现 30s 整体超时几乎必败）。这里：
-/// - 单次请求只看 `RESUME_CHUNK_TIMEOUT`，超时就带着新的 offset 再发一次（已下字节保留）；
+/// - 单次请求内按**停滞**判（连续 `STALL_TIMEOUT` 无字节才断，不按总时长）；
+///   断了就带着新的 offset 再发一次（已下字节保留）；
 /// - 只要还有速度就能续到底；连续 `RESUME_STALL_RETRIES` 次无进展才放弃（半成品**保留**，下轮继续）；
-/// - 服务器不支持 Range → 删半成品，退回一次整体下载（`BigHttpFetcher`，600s）。
+/// - 服务器不支持 Range → 删半成品，退回一次整体下载（`BigHttpFetcher`，无 Range 时的兜底）。
 fn download_resume(url: &str, max: usize, dest: &Path) -> Result<Vec<u8>, String> {
     let part = PathBuf::from(format!("{}.part", dest.display()));
     let ua = util::user_agent();
