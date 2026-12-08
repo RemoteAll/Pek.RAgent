@@ -201,10 +201,10 @@ const SMALL_FETCH_RETRY_DELAY: u64 = 3;
 /// 19 MB 的包要在 30s 内下完需 ≥0.65 MB/s，国内链路或首包慢时必然超时。
 /// 2026-12-08 实测日志就是补丁与完整包「双超时」（「请求超时（30s）」）→ 自动升级永远失败。
 ///
-/// 再放宽到 30 分钟：用户实测境外节点“整个包上传完都要几分钟”（≈ 几十 KB/s 量级），
-/// 19 MB 按 20 KB/s 需 ~16 分钟 —— 10 分钟的总预算在这种链路上不够。
-/// 大文件本就跑在独立线程，放大超时不影响面板响应。
-pub const BIG_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
+/// 再放宽到 60 分钟：用户实测境外节点“整个包上传完都要几分钟”（≈ 几十 KB/s 量级）。
+/// 注意这条只在不支持 `Range` 的**兜底整体下载**上与重试判定上用到；
+/// 支持 `Range` 时走 `download_resume`，那套是**按进展自适应**（只要还在收字节就继续，不卡总时长）。
+pub const BIG_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// 传输层错误是否值得重试（超时 / 连接失败 / 连接重置 / 中断）。
 ///

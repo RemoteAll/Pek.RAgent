@@ -425,11 +425,18 @@ fn is_executable(data: &[u8]) -> bool {
 const RESUME_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 /// 连续多少次无进展就放弃（完全停滞 → 不再白等）。
 const RESUME_STALL_RETRIES: u32 = 3;
-/// 单轮下载的总时长上限（60 分钟；≈6 KB/s 也能下完 20 MB）。
+/// 安全阀：单轮下载最长 12 小时。
 ///
-/// 境外极慢链路（用户实测“整个包上传都耍几分钟”）下，30 分钟的预算会不够；
-/// 单段 60s 超时就换请求续传，只要还有速度就能续到尾。
-const RESUME_TOTAL_DEADLINE: Duration = Duration::from_secs(3600);
+/// **正常不靠它判死**：只要还在收到字节就继续（链路慢就多等）。
+/// 它只防“极端悬挂”（比如内核层卡死、对端半死不断）把后台线程永久占住。
+const RESUME_HARD_DEADLINE: Duration = Duration::from_secs(12 * 3600);
+
+/// 预计完成时间超过它（6 小时）就放弃本轮（保留 .part，下轮继续）。
+///
+/// 不用“固定总时长”判死：同样是 20 MB，30 KB/s 要 11 分钟、5 KB/s 要 1 小时，
+/// 固定总时限对慢链路就是个硬伤。这里改成用**实测平均速率算 ETA**：
+/// 链路再慢，只要 ETA 可接受就一直续；慢到无意义时用实测数据说话并提示换源/面板上传。
+const RESUME_MAX_ETA: Duration = Duration::from_secs(6 * 3600);
 
 /// 已写字节数（文件不存在 = 0）。
 fn part_len(part: &Path) -> u64 {
@@ -488,16 +495,17 @@ fn download_resume(url: &str, max: usize, dest: &Path) -> Result<Vec<u8>, String
     }
 
     let started = Instant::now();
+    let start_offset = part_len(&part);
     let mut stall = 0u32;
     loop {
         let offset = part_len(&part);
         if offset >= total {
             break;
         }
-        if started.elapsed() > RESUME_TOTAL_DEADLINE {
+        if started.elapsed() > RESUME_HARD_DEADLINE {
             return Err(format!(
-                "下载超时（总时长 {} 分钟，已下 {offset}/{total} 字节，已保留可续传）",
-                RESUME_TOTAL_DEADLINE.as_secs() / 60
+                "下载超时（单轮已跑 {} 小时，已下 {offset}/{total} 字节，已保留可续传）",
+                RESUME_HARD_DEADLINE.as_secs() / 3600
             ));
         }
         let opts = dhrust::net::http_client::HttpClientOptions {
@@ -514,6 +522,21 @@ fn download_resume(url: &str, max: usize, dest: &Path) -> Result<Vec<u8>, String
         let now = part_len(&part);
         if now > offset {
             stall = 0;
+            // 按**本轮实测速率**估算剩余时间：慢链路只要 ETA 可接受就一直续
+            let secs = started.elapsed().as_secs_f64();
+            let written = now.saturating_sub(start_offset) as f64;
+            if secs > 5.0 && written > 0.0 {
+                let bps = written / secs;
+                let left = total.saturating_sub(now) as f64;
+                if bps > 0.0 && left / bps > RESUME_MAX_ETA.as_secs_f64() {
+                    return Err(format!(
+                        "下载过慢：实测 ≈{:.1} KB/s，预计还需超过 {} 小时（已下 {now}/{total} 字节，已保留可续传）；\
+建议改用面板上传（4MB 分片 + 断点续传）或把 AutoUpgradeUrl 换成就近源",
+                        bps / 1024.0,
+                        RESUME_MAX_ETA.as_secs() / 3600
+                    ));
+                }
+            }
             if let Err(e) = res {
                 util::log_format(
                     "自动升级：下载中断，已保留 {now} 字节，从断点继续（{}）",
