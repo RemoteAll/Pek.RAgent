@@ -527,7 +527,11 @@ fn overwrite_flag(ctx: &Ctx) -> bool {
     }
 }
 
-fn arg_u64(ctx: &Ctx, key: &str) -> Result<u64, String> {
+/// 解析非负整数查询参数（分片上传的 `offset` / `total` 等）。
+///
+/// 供本模块与升级分片接口（[`crate::webpanel`]）共用——两处各写一份就容易一处改了
+/// 错误文案或溢出口径另一处没跟上。
+pub(crate) fn arg_u64(ctx: &Ctx, key: &str) -> Result<u64, String> {
     let raw = arg(ctx, key).unwrap_or_default();
     raw.trim()
         .parse::<u64>()

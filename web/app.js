@@ -2200,11 +2200,16 @@ async function loadAgentConfig(){
 
   // 程序升级卡片
   html+=`<div class="glass-card card" style="margin-top:16px"><h2>🚀 程序升级</h2>`;
-  html+=`<p style="font-size:12px;color:var(--text-muted);margin-bottom:10px">选择新版本程序文件（Linux：pek-ragent / Windows：pek-ragent.exe），上传后服务端自动校验（影子自检）、替换程序文件并重启服务，无需手动改名或停服。</p>`;
+  html+=`<p style="font-size:12px;color:var(--text-muted);margin-bottom:10px">选择新版本程序文件（Linux：pek-ragent / Windows：pek-ragent.exe），<strong>分片上传</strong>（4MB/片，带进度条，中断或刷新页面后重新点上传即<strong>从断点续传</strong>）；服务端先影子自检，通过后才替换程序文件并重启服务，失败时保持当前程序不变。</p>`;
   html+=`<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">`;
-  html+=`<input type="file" id="upgrade-file" style="font-size:12px">`;
-  html+=`<button class="btn btn-primary" onclick="doUpgrade()">⬆ 上传并升级</button>`;
-  html+=`<span id="upgrade-msg" style="font-size:12px;color:var(--text-muted)"></span></div></div>`;
+  html+=`<input type="file" id="upgrade-file" style="font-size:12px" onchange="onUpgradePick()">`;
+  html+=`<button class="btn btn-primary" id="upgrade-btn" onclick="doUpgrade()">⬆ 上传并升级</button>`;
+  html+=`<span id="upgrade-msg" style="font-size:12px;color:var(--text-muted)"></span></div>`;
+  // 上传进度条：上传阶段显示真实字节数/百分比/速度；上传完成后切换为「服务端自检」不确定态
+  html+=`<div id="upgrade-prog" class="up-prog" style="display:none">`;
+  html+=`<div class="up-prog-head"><span id="upgrade-prog-text">准备上传…</span><span id="upgrade-prog-pct" class="up-prog-pct"></span></div>`;
+  html+=`<div class="up-prog-track"><div id="upgrade-prog-fill" class="up-prog-fill"></div></div>`;
+  html+=`</div></div>`;
 
   // 面板 HTTPS 证书卡片
   html+=`<div class="glass-card card" style="margin-top:16px"><h2>🔒 面板 HTTPS</h2>`;
@@ -2301,27 +2306,206 @@ async function saveConfig(){
  }catch(e){showToast('保存失败','error')}
 }
 
-/* ── 程序升级 ── */
-async function doUpgrade(){
+/* ── 程序升级：分片上传 + 断点续传 + 进度条 ──
+   为什么要分片：整包一次 POST 时，断网 / 刷新页面就得整包重传（几十 MB）；分片后
+   只需从服务端「已收字节」继续，进度条也能落到具体字节与速度。
+   协议（后端复用 dhrust::upload，与文件管理分片上传同一套实现）：
+     GET  /api/upgradeStatus?id=会话            → {received, max}（续传起点）
+     POST /api/upgradeChunk?id&offset&total=    → 请求体 = 本片字节 → {received,total,done}
+     POST /api/upgradeCommit                    → 校验 + 影子自检 + 替换 + 重启
+     POST /api/upgradeAbort?id=会话             → 放弃并删除临时分片
+   会话 id 由「文件名 + 大小 + 修改时间」确定性生成 → 刷新/断网后同一文件仍是同一会话。 */
+const UP_CHUNK = 4 * 1024 * 1024;  // 4MB/片：服务端内存恒定，续传粒度也够细
+const UP_RETRY = 3;                // 单片传输层重试次数（断网 / 连接重置）
+
+let _upgrading=false;      // 防重复提交（按钮禁用 + 这里兜底）
+let _upT0=0;               // 本次续传起算时间（算速度/剩余）
+let _upLoadedBase=0;       // 本次续传起点（速度按「本次实际发送」算，不把上次的算进来）
+let _upResumed=0;          // 续传时服务端已有的字节数（文案用）
+let _upDone=0;             // 已确认送达服务端的字节数（中断提示用）
+
+function upgradePickedFile(){
  const input=$('upgrade-file');
- const f=input&&input.files?input.files[0]:null;
+ return input&&input.files?input.files[0]:null;
+}
+/* 选择文件后就把大小显示出来（原生 file input 只给文件名，不给大小） */
+function onUpgradePick(){
+ const f=upgradePickedFile(),msg=$('upgrade-msg');
+ upProgHide();
+ if(msg)msg.textContent=f?`已选择：${f.name}（${fmtBytes(f.size)}）`:'';
+}
+function upProgHide(){const box=$('upgrade-prog');if(box)box.style.display='none'}
+function upProgShow(){const box=$('upgrade-prog');if(box)box.style.display=''}
+/* 上传阶段：真实百分比 */
+function upProgSet(pct,text,state){
+ upProgShow();
+ const fill=$('upgrade-prog-fill'),tx=$('upgrade-prog-text'),pc=$('upgrade-prog-pct');
+ if(fill){
+  fill.classList.remove('indet');
+  fill.classList.toggle('err',state==='err');
+  fill.classList.toggle('done',state==='done');
+  if(state==='done')fill.style.width='100%';
+  else if(pct!=null)fill.style.width=Math.max(0,Math.min(100,pct))+'%';
+ }
+ if(pc){
+  if(pct!=null)pc.textContent=Math.round(pct)+'%';
+  else pc.textContent=state==='err'?'失败':(state==='done'?'完成':'');
+ }
+ if(tx&&text)tx.textContent=text;
+}
+/* 服务端校验 / 影子自检阶段：耗时不可知 → 流动条纹，不伪造百分比 */
+function upProgIndeterminate(text){
+ upProgShow();
+ const fill=$('upgrade-prog-fill'),tx=$('upgrade-prog-text'),pc=$('upgrade-prog-pct');
+ if(fill){fill.classList.remove('err','done');fill.classList.add('indet')}
+ if(pc)pc.textContent='';
+ if(tx)tx.textContent=text;
+}
+/* 上传进度文案：字节 + 百分比 + 本次速度 + 剩余时间；续传时说明跳过了多少 */
+function upProgTick(done,total){
+ const pct=total>0?done/total*100:0;
+ const sec=Math.max(0.001,(Date.now()-_upT0)/1000);
+ const sent=Math.max(0,done-_upLoadedBase);
+ const bps=sent/sec;
+ let tail=` · ${fmtRate(bps)}`;
+ if(bps>0&&total>done)tail+=` · 剩余约 ${Math.ceil((total-done)/bps)} 秒`;
+ const resume=_upResumed>0?`（断点续传，已跳过 ${fmtBytes(_upResumed)}）`:'';
+ upProgSet(pct,`上传中… ${fmtBytes(done)} / ${fmtBytes(total)}${tail}${resume}`);
+}
+/* 稳定会话 id：文件名+大小+修改时间 → 两路 FNV-1a 32 位（16 位十六进制）。
+   刻意不用 crypto.subtle：面板常以明文 http://IP 访问，那种环境不是安全上下文，
+   该 API 直接 undefined —— 不能用它来决定续传标识。 */
+function upResumeId(f){
+ const s=`${f.name}|${f.size}|${f.lastModified||0}`;
+ let h1=0x811c9dc5,h2=0x01000193;
+ for(let i=0;i<s.length;i++){
+  const c=s.charCodeAt(i);
+  h1=Math.imul(h1^c,16777619)>>>0;
+  h2=Math.imul(h2+c,2246822519)>>>0;
+ }
+ return ('00000000'+h1.toString(16)).slice(-8)+('00000000'+h2.toString(16)).slice(-8);
+}
+/* 带上传进度的 POST（对齐「上传应用包部署」的 XHR 做法） */
+function uploadWithProgress(url,file,onProgress){
+ return new Promise((resolve,reject)=>{
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST',url,true);
+  if(token)xhr.setRequestHeader('Authorization','Bearer '+token);
+  xhr.setRequestHeader('Content-Type','application/octet-stream');
+  xhr.timeout=10*60*1000; // 单片 4MB，10 分钟足够；超时后按失败重试/续传处理
+  xhr.upload.onprogress=e=>{if(e.lengthComputable&&onProgress)onProgress(e.loaded,e.total)};
+  xhr.onload=()=>resolve({status:xhr.status,text:xhr.responseText||''});
+  // 传输层失败（连接重置/超时）与 HTTP 层失败（状态码）文案必须能区分
+  xhr.onerror=()=>reject(new Error('网络中断或连接被重置'));
+  xhr.ontimeout=()=>reject(new Error('单片上传超时'));
+  xhr.onabort=()=>reject(new Error('上传已取消'));
+  xhr.send(file);
+ });
+}
+/* 查询服务端已收字节（失败返回 null，调用方按「从当前 offset 继续」处理） */
+async function upgradeReceived(id){
+ try{
+  const st=await api('/api/upgradeStatus?id='+encodeURIComponent(id));
+  return st&&st.code===0&&st.data?Number(st.data.received||0):null;
+ }catch(e){return null}
+}
+/* 分片上传主循环：断点续传 + 单片重试 + 位置失配自动对齐 */
+async function uploadUpgradeChunks(f,id){
+ let offset=0;
+ // 1) 续传起点：服务端已经有部分字节就跳过（刷新页面后照样能接着传）
+ try{
+  const st=await api('/api/upgradeStatus?id='+encodeURIComponent(id));
+  if(st&&st.code===0&&st.data){
+   const max=Number(st.data.max||0);
+   if(max>0&&f.size>max)throw new Error(`文件超过服务端上限 ${fmtBytes(max)}`);
+   const recv=Number(st.data.received||0);
+   if(recv>0&&recv<=f.size){offset=recv;_upResumed=recv}
+   else if(recv>f.size){
+    // 残留分片比本次文件还大（换了同名同大小的文件）：清掉从头传
+    await fetch('/api/upgradeAbort?id='+encodeURIComponent(id),{method:'POST',headers:token?{'Authorization':'Bearer '+token}:{}}).catch(()=>{});
+   }
+  }
+ }catch(e){
+  // 鉴权失败必须冒泡；其它（状态查询偶发失败）不能卡住上传
+  if(String(e&&e.message)==='Unauthorized')throw e;
+  console.warn('查询升级续传状态失败，从 0 开始上传',e);
+ }
+ _upDone=offset;_upLoadedBase=offset;_upT0=Date.now();
+ // 2) 逐片上传
+ while(offset<f.size){
+  const blob=f.slice(offset,Math.min(offset+UP_CHUNK,f.size));
+  let attempt=0;
+  for(;;){
+   try{
+    const url=`/api/upgradeChunk?id=${encodeURIComponent(id)}&offset=${offset}&total=${f.size}`;
+    const r=await uploadWithProgress(url,blob,loaded=>upProgTick(Math.min(offset+loaded,f.size),f.size));
+    let j=null;
+    try{j=JSON.parse(r.text||'')}catch(e){}
+    if(!j)throw new Error(`服务端返回内容无法解析（HTTP ${r.status}）`);
+    if(j.code!==0){
+     // 位置不匹配等：先重新对齐（别处可能已收过一片），而不是盲目重发同一片
+     const recv=await upgradeReceived(id);
+     if(recv!=null&&recv!==offset&&recv<=f.size){offset=recv;_upDone=offset;break}
+     // 服务端已明确拒绝（格式/大小/位置）→ 重发同一片也不会成功，直接抛出去
+     const bad=new Error(j.message||'上传分片失败');bad.fatal=true;throw bad;
+    }
+    offset=Number(j.data&&j.data.received!=null?j.data.received:offset+blob.size);
+    _upDone=offset;
+    break;
+   }catch(e){
+    if(e&&e.fatal)throw e;
+    attempt++;
+    if(attempt>UP_RETRY)throw e;   // 已传部分在服务端保留，稍后重新点上传即从断点继续
+    await new Promise(res=>setTimeout(res,600*attempt));
+   }
+  }
+ }
+}
+async function doUpgrade(){
+ const f=upgradePickedFile();
  if(!f){showToast('请先选择升级文件','error');return}
+ if(!f.size){showToast('文件为空（0 字节），请重新选择','error');return}
+ if(_upgrading){showToast('升级进行中，请稍候','info');return}
  const mb=(f.size/1048576).toFixed(2);
- showModal('程序升级',`确定上传「${esc(f.name)}」（${mb} MB）并升级？<br><span style="font-size:12px;color:var(--text-muted)">服务端会先执行影子自检，通过后自动替换程序文件并重启服务；失败时保持当前程序不变。</span>`,'确认升级',async()=>{
-  const msg=$('upgrade-msg');
+ showModal('程序升级',`确定上传「${esc(f.name)}」（${mb} MB）并升级？<br><span style="font-size:12px;color:var(--text-muted)">分片上传、支持断点续传（中断后重新点「上传并升级」即从断点继续）；服务端先执行影子自检，通过后才替换程序并重启，失败时保持当前程序不变。</span>`,'确认升级',async()=>{
+  const msg=$('upgrade-msg'),btn=$('upgrade-btn');
+  _upgrading=true;_upT0=Date.now();_upLoadedBase=0;_upResumed=0;_upDone=0;
+  if(btn)btn.disabled=true;
+  let phase='upload';
   try{
-   if(msg)msg.textContent='上传中…';
-   const r=await fetch('/api/upgrade',{method:'POST',headers:{'Authorization':'Bearer '+token,'Content-Type':'application/octet-stream'},body:f});
-   const j=await r.json();
+   if(msg)msg.textContent='';
+   upProgSet(0,`准备上传… 0 B / ${fmtBytes(f.size)}`);
+   const id=upResumeId(f);
+   await uploadUpgradeChunks(f,id);
+   // 3) 分片齐了才提交：服务端校验 + 影子自检 + 替换（耗时不可知 → 不确定态，不伪造百分比）
+   phase='commit';
+   upProgIndeterminate('分片已收齐，服务端校验与影子自检中（可能需要几十秒，请勿关闭页面）…');
+   const j=await api('/api/upgradeCommit',{method:'POST',body:'{}'});
    if(msg)msg.textContent=j.message||'';
-   showToast(j.message||(j.code===0?'升级完成':'升级失败'),j.code===0?'success':'error');
    if(j.code===0){
-    if(msg)msg.textContent='升级完成，服务重启中…';
+    upProgSet(100,'升级完成，服务重启中…','done');
+    showToast(j.message||'升级完成','success');
     setTimeout(()=>location.reload(),8000);
+   }else{
+    upProgSet(null,'升级失败（当前程序保持不变）：'+(j.message||'未知原因'),'err');
+    showToast(j.message||'升级失败','error');
    }
   }catch(e){
-   if(msg)msg.textContent='上传失败：'+(e.message||e);
-   showToast('上传失败（若服务正在重启，属正常现象）','error');
+   const reason=(e&&e.message)||String(e);
+   if(phase==='commit'){
+    upProgSet(null,'升级提交失败：'+reason,'err');
+    if(msg)msg.textContent='升级提交失败：'+reason;
+    showToast('升级失败：'+reason,'error');
+   }else{
+    // 传输层中断：分片已在服务端保留，重试即从断点继续（这是分片上传的核心收益）
+    const hint=_upDone>0?`（已上传 ${fmtBytes(_upDone)}，重新点「上传并升级」可从断点继续）`:'';
+    upProgSet(null,'上传中断：'+reason+hint,'err');
+    if(msg)msg.textContent='上传中断：'+reason;
+    showToast('上传中断，可从断点续传','error');
+   }
+  }finally{
+   _upgrading=false;
+   if(btn)btn.disabled=false;
   }
  });
 }

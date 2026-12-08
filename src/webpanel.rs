@@ -695,6 +695,8 @@ const ACTION_TITLES: &[(&str, &str)] = &[
     ("updateConfig", "更新配置"),
     ("changePassword", "修改密码"),
     ("upgrade", "程序升级"),
+    ("upgradeCommit", "提交升级包"),
+    ("upgradeAbort", "放弃升级上传"),
     ("selfUpgradeCheck", "检查升级"),
     ("syncTime", "同步系统时间"),
     ("startService", "启动子服务"),
@@ -862,6 +864,18 @@ pub fn build_api_controller(panel: Arc<WebPanel>) -> Controller {
         guarded(panel.clone(), PERM_WATCHDOG, watchdog),
     );
     controller = controller.post("upgrade", guarded(panel.clone(), PERM_CONFIG, upgrade));
+    // 升级分片续传：分片/状态/放弃**不走 guarded**（每片一条审计会把审计表刷爆），
+    // 鉴权与配置权限在函数内校验；真正落盘替换的 upgradeCommit 仍走 guarded 审计一次。
+    let p = panel.clone();
+    controller = controller.get("upgradeStatus", move |ctx| upgrade_status(&p, ctx));
+    let p = panel.clone();
+    controller = controller.post("upgradeChunk", move |ctx| upgrade_chunk(&p, ctx));
+    let p = panel.clone();
+    controller = controller.post("upgradeAbort", move |ctx| upgrade_abort(&p, ctx));
+    controller = controller.post(
+        "upgradeCommit",
+        guarded(panel.clone(), PERM_CONFIG, upgrade_commit),
+    );
     controller = controller.post(
         "syncTime",
         guarded(panel.clone(), PERM_DASHBOARD, sync_time),
@@ -3466,6 +3480,261 @@ fn upgrade(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
     }
 }
 
+// ————— 程序升级：分片 + 断点续传（复用 `dhrust::upload`，纯文件系统、无解压依赖）—————
+//
+// 为什么分片：单次 POST 要把整包读进内存，且断网/刷新页面就得整包重传。
+// 分片后服务端内存只有一片（前端 4MB/片），断点续传只需从「服务端已收字节」继续。
+// 协议与文件管理分片上传同一套 `dhrust::upload`（临时分片 `.pek-upload-{id}.part` → 收齐原子落盘）：
+//   GET  /api/upgradeStatus?id=会话                 → {received, max}（断点续传起点）
+//   POST /api/upgradeChunk?id=&offset=&total=       → 请求体=本片字节 → {received,total,done}
+//   POST /api/upgradeCommit                         → 校验 + 影子自检 + 替换 + 重启（只审计这一次）
+//   POST /api/upgradeAbort?id=会话                  → 放弃并删除临时分片
+// 会话 id 由前端按「文件名+大小+修改时间」确定性生成 → 刷新/断网后仍是同一会话，可续传。
+
+/// 升级包大小上限（影子自检要完整跑一遍，超过这个体积基本都是选错文件）。
+const UPGRADE_MAX_SIZE: u64 = 512 * 1024 * 1024;
+
+/// 空闲分片保留时长（超过即清理，避免程序目录里堆积 `.part`）。
+const UPGRADE_PART_IDLE_SECS: u64 = 24 * 3600;
+
+/// 升级目标（程序自身路径、所在目录、暂存文件名 `{程序名}.new`）。
+struct UpgradeTarget {
+    /// 当前程序完整路径（最终替换目标 / 移交新版本用）
+    exe: PathBuf,
+    /// 程序所在目录（临时分片与暂存文件都放这里，保证同盘原子改名）
+    dir: PathBuf,
+    /// 暂存文件名（`{程序名}.new`，与单次上传口径一致）
+    staged_name: String,
+}
+
+impl UpgradeTarget {
+    /// 暂存文件完整路径。
+    fn staged(&self) -> PathBuf {
+        self.dir.join(&self.staged_name)
+    }
+}
+
+/// 解析升级目标（定位失败时给出具体原因，便于运维判断是路径还是权限问题）。
+fn upgrade_target() -> Result<UpgradeTarget, String> {
+    let current = std::env::current_exe().map_err(|e| format!("无法定位当前程序文件：{e}"))?;
+    let exe = util::lexical_normalize(&current);
+    let dir = exe
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("无法定位程序所在目录：{}", exe.display()))?;
+    let file_name = exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("当前程序文件名无法识别：{}", exe.display()))?
+        .to_string();
+    Ok(UpgradeTarget {
+        exe,
+        dir,
+        staged_name: format!("{file_name}.new"),
+    })
+}
+
+/// 分片上传/查询/放弃的鉴权（**不写审计**：每片审计一次会把审计表刷爆，
+/// 提交（`upgradeCommit`）才经 [`guarded`] 审计一次；这里仍校验登录态与配置权限）。
+fn upgrade_upload_auth(panel: &WebPanel, ctx: &Ctx) -> Option<ActionResult> {
+    let Some(principal) = panel.principal(ctx) else {
+        return Some(json_error(401, "Unauthorized"));
+    };
+    if !principal.allowed(PERM_CONFIG) {
+        return Some(json_error(403, "没有权限执行该操作（需要「配置」权限）"));
+    }
+    None
+}
+
+/// 清理超时未续传的临时分片（只在查询状态时顺带做，低频 O(目录项数)，不新增周期任务）。
+fn cleanup_stale_upgrade_parts(dir: &Path) {
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(dhrust::upload::UPLOAD_TMP_PREFIX) || !name.ends_with(".part") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age.as_secs() > UPGRADE_PART_IDLE_SECS);
+        if stale {
+            let path = entry.path();
+            match std::fs::remove_file(&path) {
+                Ok(()) => util::log_format("清理超时空闲升级分片：{}", &[&path.display().to_string()]),
+                Err(e) => util::log_error(&format!(
+                    "清理超时空闲升级分片失败（{}）：{e}",
+                    path.display()
+                )),
+            }
+        }
+    }
+}
+
+/// `GET /api/upgradeStatus?id=会话` → `{received, max}`：断点续传起点。
+fn upgrade_status(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
+    if let Some(r) = upgrade_upload_auth(panel, ctx) {
+        return r;
+    }
+    let t = match upgrade_target() {
+        Ok(v) => v,
+        Err(e) => return json_error(500, &e),
+    };
+    cleanup_stale_upgrade_parts(&t.dir);
+    match dhrust::upload::upload_received(&t.dir, &arg(ctx, "id").unwrap_or_default()) {
+        Ok(received) => json_result(
+            0,
+            "",
+            Some(json!({ "received": received, "max": UPGRADE_MAX_SIZE })),
+        ),
+        Err(e) => json_error(400, &e),
+    }
+}
+
+/// `POST /api/upgradeChunk?id=会话&offset=&total=`：请求体 = 本片字节（前端 4MB/片）。
+///
+/// 返回 `{received,total,done}`；`done=true` 表示暂存文件 `{程序名}.new` 已原子落盘，
+/// 随后调用 `/api/upgradeCommit` 才真正校验并替换（避免「传完即换」）。
+fn upgrade_chunk(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
+    if let Some(r) = upgrade_upload_auth(panel, ctx) {
+        return r;
+    }
+    let t = match upgrade_target() {
+        Ok(v) => v,
+        Err(e) => return json_error(500, &e),
+    };
+    let id = arg(ctx, "id").unwrap_or_default();
+    let offset = match crate::fileman::arg_u64(ctx, "offset") {
+        Ok(v) => v,
+        Err(e) => return json_error(400, &e),
+    };
+    let total = match crate::fileman::arg_u64(ctx, "total") {
+        Ok(v) => v,
+        Err(e) => return json_error(400, &e),
+    };
+    if total == 0 {
+        return json_error(400, "升级文件为空（0 字节），请重新选择文件");
+    }
+    if total > UPGRADE_MAX_SIZE {
+        return json_error(
+            400,
+            &format!("升级文件过大（上限 {} MB）", UPGRADE_MAX_SIZE / 1048576),
+        );
+    }
+    // `overwrite=true`：目标就是本模块自己的暂存文件 `{程序名}.new`，重传覆盖是正常行为
+    match dhrust::upload::upload_chunk(&t.dir, &t.staged_name, &id, offset, total, &ctx.req.body, true)
+    {
+        Ok(p) => json_result(
+            0,
+            if p.done { "分片已收齐" } else { "分片已接收" },
+            Some(json!({
+                "received": p.received,
+                "total": p.total,
+                "done": p.done,
+            })),
+        ),
+        Err(e) => json_error(400, &e),
+    }
+}
+
+/// `POST /api/upgradeAbort?id=会话`：放弃上传并删除临时分片（不删除已收齐的暂存文件）。
+fn upgrade_abort(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
+    if let Some(r) = upgrade_upload_auth(panel, ctx) {
+        return r;
+    }
+    let t = match upgrade_target() {
+        Ok(v) => v,
+        Err(e) => return json_error(500, &e),
+    };
+    match dhrust::upload::upload_abort(&t.dir, &arg(ctx, "id").unwrap_or_default()) {
+        Ok(()) => json_result(0, "已放弃上传", None),
+        Err(e) => json_error(400, &e),
+    }
+}
+
+/// `POST /api/upgradeCommit`：校验分片已收齐的暂存文件 → 影子自检 → 原子替换 → 自动重启。
+///
+/// 与单次上传 [`upgrade`] 的收尾完全一致，区别只是**不再把整包读进内存**：
+/// 形态校验只读前 4 字节（ELF/PE 魔数），完整性由分片累加的总大小与 `dhrust::upload`
+/// 的「offset 必须等于已收字节」共同保证，链路安全由 HTTPS 保证。
+fn upgrade_commit(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
+    if !panel.check_auth(ctx) {
+        return json_error(401, "Unauthorized");
+    }
+    let t = match upgrade_target() {
+        Ok(v) => v,
+        Err(e) => return json_error(500, &e),
+    };
+    let staged = t.staged();
+    let md = match std::fs::metadata(&staged) {
+        Ok(m) => m,
+        Err(_) => {
+            return json_error(
+                400,
+                "没有待提交的升级文件（分片未收齐、已清理或从未上传），请重新上传",
+            );
+        }
+    };
+    if !md.is_file() || md.len() == 0 {
+        let _ = std::fs::remove_file(&staged);
+        return json_error(400, "升级文件为空，请重新上传");
+    }
+    if md.len() > UPGRADE_MAX_SIZE {
+        let _ = std::fs::remove_file(&staged);
+        return json_error(
+            400,
+            &format!("升级文件过大（上限 {} MB）", UPGRADE_MAX_SIZE / 1048576),
+        );
+    }
+    // 形态校验：只读前 4 字节（旧的单次上传路径是整包在内存里判断魔数）
+    let mut head = [0u8; 4];
+    {
+        use std::io::Read;
+        let opened = std::fs::File::open(&staged)
+            .and_then(|mut f| f.read_exact(&mut head).map(|()| ()))
+            .is_ok();
+        if !opened {
+            let _ = std::fs::remove_file(&staged);
+            return json_error(400, "升级文件读取失败（不足 4 字节），请重新上传");
+        }
+    }
+    if &head[..4] != b"\x7FELF" && &head[..2] != b"MZ" {
+        let _ = std::fs::remove_file(&staged);
+        return json_error(400, "文件格式校验失败：不是可执行程序（ELF/PE）");
+    }
+
+    match agent::apply_upgrade(&staged, &t.exe, 0) {
+        Ok(()) => {
+            util::log_format(
+                "Web 面板分片升级：影子自检通过，程序文件已替换（{} 字节）",
+                &[&md.len().to_string()],
+            );
+            // 延迟 1 秒再移交新版本：确保本次 HTTP 响应先送达浏览器
+            let mgr = panel.manager.clone();
+            let target = t.exe.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1000));
+                agent::handoff_to_new_version(&target, &mgr);
+            });
+            json_result(
+                0,
+                "升级完成：影子自检通过，程序文件已替换，服务即将自动切换新版本",
+                None,
+            )
+        }
+        Err(e) => {
+            // 失败清理暂存文件（原因已告知；避免残留触发周期性重试）
+            let _ = std::fs::remove_file(&staged);
+            json_error(500, &format!("升级失败（当前程序保持不变）：{e}"))
+        }
+    }
+}
+
 /// 更新星尘配置（安全白名单）。
 fn update_star_config(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
     if !panel.check_auth(ctx) {
@@ -4669,6 +4938,129 @@ mod tests {
         ));
         assert!(!staged.exists(), "失败后应清理暂存文件");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 构造分片升级接口的测试上下文（参数走查询串，请求体是本片字节）。
+    fn chunk_ctx(query: &str, body: &[u8], token: Option<&str>) -> Ctx {
+        let headers = match token {
+            Some(token) => vec![("Authorization".to_string(), format!("Bearer {token}"))],
+            None => Vec::new(),
+        };
+        Ctx::build(HttpRequest {
+            method: "POST".to_string(),
+            path: "/api/upgradeChunk".to_string(),
+            query: query.to_string(),
+            headers,
+            body: body.to_vec().into(),
+            remote_addr: Some("192.168.1.100:50000".to_string()),
+        })
+    }
+
+    /// 分片升级：状态 → 分片 → 位置校验 → 收齐 → 放弃（提交会替换测试进程自身，不在单测里做）。
+    ///
+    /// 覆盖断点续传的两个关键性质：① 续传起点来自服务端已收字节；② 乱序/重复分片被拒绝。
+    #[test]
+    fn upgrade_chunked_upload_resumes_and_rejects_bad_requests() {
+        let (panel, dir) = panel_with_default_password();
+        let token = body_json(login(
+            &panel,
+            &context("POST", "/api/login", r#"{"user":"admin","password":"admin"}"#, None),
+        ))["data"]["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let target = upgrade_target().expect("应能定位升级目标");
+        let staged = target.staged();
+        let _ = std::fs::remove_file(&staged); // 上次失败残留先清掉，避免误判
+        let id = "abcdefgh1234";
+
+        // 未鉴权：一律拒绝（分片接口不上审计，但鉴权与配置权限照旧校验）
+        assert_eq!(
+            body_json(upgrade_status(&panel, &chunk_ctx(&format!("id={id}"), b"", None)))["code"],
+            401
+        );
+        assert_eq!(
+            body_json(upgrade_chunk(&panel, &chunk_ctx(&format!("id={id}&offset=0&total=8"), b"ab", None)))["code"],
+            401
+        );
+
+        // 空文件 / 超大 → 400（在写盘前就拒）
+        let j = body_json(upgrade_chunk(
+            &panel,
+            &chunk_ctx(&format!("id={id}&offset=0&total=0"), b"ab", Some(&token)),
+        ));
+        assert_eq!(j["code"], 400);
+        let j = body_json(upgrade_chunk(
+            &panel,
+            &chunk_ctx(
+                &format!("id={id}&offset=0&total={}", UPGRADE_MAX_SIZE + 1),
+                b"ab",
+                Some(&token),
+            ),
+        ));
+        assert_eq!(j["code"], 400);
+
+        // 第一片：已收 4 字节，未完成
+        let j = body_json(upgrade_chunk(
+            &panel,
+            &chunk_ctx(&format!("id={id}&offset=0&total=8"), b"abcd", Some(&token)),
+        ));
+        assert_eq!(j["code"], 0, "首片应被接收：{j}");
+        assert_eq!(j["data"]["received"], 4);
+        assert_eq!(j["data"]["done"], false);
+
+        // 断点续传起点：服务端已收 4 字节
+        let j = body_json(upgrade_status(
+            &panel,
+            &chunk_ctx(&format!("id={id}"), b"", Some(&token)),
+        ));
+        assert_eq!(j["code"], 0);
+        assert_eq!(j["data"]["received"], 4);
+        assert_eq!(j["data"]["max"], UPGRADE_MAX_SIZE);
+
+        // 重复/乱序分片：offset 与服务端已收字节不符 → 400（防写出花文件）
+        let j = body_json(upgrade_chunk(
+            &panel,
+            &chunk_ctx(&format!("id={id}&offset=0&total=8"), b"abcd", Some(&token)),
+        ));
+        assert_eq!(j["code"], 400);
+        assert!(
+            j["message"].as_str().unwrap_or("").contains("位置不匹配"),
+            "应明确提示位置不匹配：{j}"
+        );
+
+        // 第二片（从续传起点继续）：收齐并原子落盘到暂存文件
+        let j = body_json(upgrade_chunk(
+            &panel,
+            &chunk_ctx(&format!("id={id}&offset=4&total=8"), b"efgh", Some(&token)),
+        ));
+        assert_eq!(j["code"], 0, "末片应被接收：{j}");
+        assert_eq!(j["data"]["done"], true);
+        assert_eq!(
+            std::fs::read(&staged).expect("暂存文件应已落盘"),
+            b"abcdefgh",
+            "分片应按 offset 顺序拼装"
+        );
+        // 临时分片已被合入，续传起点归零
+        assert_eq!(
+            body_json(upgrade_status(
+                &panel,
+                &chunk_ctx(&format!("id={id}"), b"", Some(&token))
+            ))["data"]["received"],
+            0
+        );
+
+        // 放弃上传：只删临时分片，不动已收齐的暂存文件（提交时才决定是否用它）
+        let j = body_json(upgrade_abort(
+            &panel,
+            &chunk_ctx(&format!("id={id}"), b"", Some(&token)),
+        ));
+        assert_eq!(j["code"], 0);
+        assert!(staged.exists(), "放弃上传不应删除已收齐的暂存文件");
+
+        // 清理本次测试写入程序目录的暂存文件
+        let _ = std::fs::remove_file(&staged);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

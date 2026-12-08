@@ -325,6 +325,18 @@ html.light .ai-msg pre{background:rgba(0,0,0,0.05)}
 #panel-audit select{padding:8px 10px;border:1px solid var(--border-default);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-primary);font-size:13px;outline:none}
 .card.drop-candidate,.card2.drop-candidate{outline:2px dashed rgba(91,91,255,.28);outline-offset:2px}
 .drop-hint{font-size:11px;color:#8b93a7;margin-top:8px}
+/* ── 程序升级：上传进度条 ──
+   .up-prog-fill 走真实百分比（width 由 JS 设置）；.indet 用于「服务端校验/影子自检」阶段
+   ——耗时不可知，只用流动条纹表达「在做事」，不伪造百分比。 */
+.up-prog{margin-top:12px}
+.up-prog-head{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px;color:var(--text-secondary);margin-bottom:6px}
+.up-prog-pct{font-family:var(--font-mono);font-weight:700;color:var(--text-primary);min-width:42px;text-align:right}
+.up-prog-track{height:8px;border-radius:999px;background:var(--surface-3);border:1px solid var(--border-subtle);overflow:hidden}
+.up-prog-fill{height:100%;width:0;border-radius:999px;background:var(--gradient-brand);transition:width .18s linear}
+.up-prog-fill.indet{width:35%!important;animation:upProgIndet 1.15s var(--ease-out-quart) infinite}
+.up-prog-fill.done{background:var(--green)}
+.up-prog-fill.err{background:var(--red)}
+@keyframes upProgIndet{0%{margin-left:-35%}100%{margin-left:100%}}
 /* ── 安全页（WAF）与页脚耗时 ── */
 .waf-row{display:flex;flex-wrap:wrap;gap:10px 22px;align-items:center;margin:10px 0;font-size:13px}
 .waf-row label{display:inline-flex;align-items:center;gap:6px;color:var(--text-secondary)}
