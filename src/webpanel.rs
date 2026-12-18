@@ -29,7 +29,7 @@ use dhrust::net::controller::{
     ActionResult, Controller, arg, arg_bool, arg_i64, json_body, json_error, json_result,
 };
 use dhrust::net::http::HttpResponse;
-use dhrust::net::login_guard::LoginGuard;
+use dhrust::net::login_guard::{LoginGuard, UserDelayGuard};
 use dhrust::net::panel_auth::{bearer_token, client_ip, is_loopback, AuthLevel, TokenStore};
 use dhrust::net::router::Ctx;
 use dhrust::web::{format_bytes, format_speed};
@@ -100,8 +100,13 @@ pub struct WebPanel {
     sessions_file: Option<PathBuf>,
     /// 登录挑战表（一次性 nonce；默认 2 分钟过期）
     challenges: Mutex<HashMap<String, Challenge>>,
-    /// 登录限流（默认 15 分钟 5 次 → 封禁 5 分钟；实现下沉 `dhrust::net::login_guard`）
+    /// 登录限流（按「来源 IP + 账号」计数：15 分钟 5 次失败 → 封禁 5 分钟；
+    /// 只锁该 IP 下的该账号，**不连带**封禁同出口 IP 的其他用户；实现下沉 `dhrust::net::login_guard`）
     logins: LoginGuard,
+    /// 来源 IP 全局兜底限流（防同 IP 轮换账号扫库：15 分钟 50 次失败 → 封禁 5 分钟）
+    ip_logins: LoginGuard,
+    /// 账号维度递增延时（防换 IP 爆破同一账号；只延时、不硬锁定；`dhrust::net::login_guard::UserDelayGuard`）
+    user_delay: UserDelayGuard,
     /// Web 应用防火墙（「安全」页：在线开关 + 参考配置）
     pub waf: Arc<pek_rwaf::Waf>,
 }
@@ -132,6 +137,12 @@ impl WebPanel {
             sessions_file: (hours > 0).then(|| base.join(SESSIONS_FILE)),
             challenges: Mutex::new(HashMap::new()),
             logins: LoginGuard::new(),
+            ip_logins: LoginGuard::with_policy(
+                50,
+                Duration::from_secs(15 * 60),
+                Duration::from_secs(5 * 60),
+            ),
+            user_delay: UserDelayGuard::new(),
             waf,
         });
         panel.load_sessions();
@@ -268,11 +279,21 @@ impl WebPanel {
 
         // 数据库用户（数据库不可用时仅内置管理员可登录）
         match audit::verify_login(&self.base, user, password) {
-            Ok(Some(u)) => Some(Principal {
-                name: u.user_name.clone(),
-                is_admin: false,
-                perms: u.permissions.clone(),
-            }),
+            Ok(Some(u)) => {
+                // 本机屏蔽：即使记录还在（竞态/手工）也不允许登录
+                if crate::panel_users::is_blocked(&self.base, &u.user_name) {
+                    util::log_format(
+                        "面板登录被拒绝：{} 在本机屏蔽名单内",
+                        &[&u.user_name],
+                    );
+                    return None;
+                }
+                Some(Principal {
+                    name: u.user_name.clone(),
+                    is_admin: false,
+                    perms: u.permissions.clone(),
+                })
+            }
             Ok(None) => None,
             Err(e) => {
                 util::log_error(&format!("登录时读取面板用户失败：{e}"));
@@ -309,11 +330,16 @@ impl WebPanel {
             });
         }
         match audit::find_user(&self.base, name) {
-            Ok(Some(u)) if u.enabled => Some(Principal {
-                name: u.user_name.clone(),
-                is_admin: false,
-                perms: u.permissions.clone(),
-            }),
+            Ok(Some(u)) if u.enabled => {
+                if crate::panel_users::is_blocked(&self.base, &u.user_name) {
+                    return None;
+                }
+                Some(Principal {
+                    name: u.user_name.clone(),
+                    is_admin: false,
+                    perms: u.permissions.clone(),
+                })
+            }
             _ => None,
         }
     }
@@ -751,6 +777,7 @@ const ACTION_TITLES: &[(&str, &str)] = &[
     ("termCommand", "终端命令"),
     ("userSave", "保存面板用户"),
     ("userDelete", "删除面板用户"),
+    ("userBlock", "本机屏蔽面板用户"),
     ("userResetPassword", "重置用户密码"),
     ("auditLogs", "查看操作日志"),
 ];
@@ -1157,6 +1184,7 @@ pub fn build_star_controller(panel: Arc<WebPanel>) -> Controller {
         "userDelete",
         guarded(panel.clone(), PERM_USERS, user_delete),
     );
+    controller = controller.post("userBlock", guarded(panel.clone(), PERM_USERS, user_block));
     controller = controller.get("auditLogs", guarded(panel.clone(), PERM_AUDIT, audit_logs));
 
     // AI 助手（服务器问题分析；模型接口/Key 可在配置页自定义）
@@ -1258,15 +1286,44 @@ fn logout_all(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
     json_result(0, &format!("已退出 {removed} 个其它会话"), None)
 }
 
+/// 登录限流键：来源 IP + 账号（用户名去空白、小写）。
+///
+/// 按「IP + 账号」计数而非只按 IP：否则同一出口 IP（内网 NAT / 反代未透传）下
+/// 任何一个人故意输错 5 次就能让全部人一起被 429（DoS 放大）。
+fn login_key(ip: &str, user: &str) -> String {
+    format!("{ip}|{}", user.trim().to_ascii_lowercase())
+}
+
 /// 登录：签发令牌（成功/失败均写入操作审计）。
 fn login(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
     let ip = panel.client_ip(ctx);
 
-    if panel.logins.is_blocked(&ip) {
+    // IP 全局兜底（高阈值）：防同 IP 轮换账号扫库；正常单人输错不会触发
+    if panel.ip_logins.is_blocked(&ip) {
         return json_error(429, "Too many failed attempts. Try again later.");
     }
 
     let user = arg(ctx, "user").unwrap_or_default();
+    let acct_key = login_key(&ip, &user);
+    if panel.logins.is_blocked(&acct_key) {
+        return json_error(429, "Too many failed attempts. Try again later.");
+    }
+
+    // 账号维度递增延时（防换 IP 爆破同一账号；只延时、不硬锁定，
+    // 避免「知道用户名就能把管理员锁在门外」）
+    let delay = panel.user_delay.delay(&user);
+    if !delay.is_zero() {
+        util::log_format(
+            "Web 面板登录：账号 {} 近期失败 {} 次，本次校验前延时 {} ms（{}）",
+            &[
+                &user,
+                &panel.user_delay.failures(&user).to_string(),
+                &delay.as_millis().to_string(),
+                &ip,
+            ],
+        );
+        std::thread::sleep(delay);
+    }
 
     // 优先挑战式登录（`nonce` + `response`，密码不出网）；未提供时兼容旧明文口令（脚本/旧前端）
     let challenge = match (arg(ctx, "nonce"), arg(ctx, "response")) {
@@ -1289,7 +1346,8 @@ fn login(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
         Some(principal) => {
             let token = panel.tokens.issue_with(principal.clone());
             panel.save_sessions();
-            panel.logins.record_success(&ip);
+            panel.logins.record_success(&acct_key);
+            panel.user_delay.record_success(&user);
             util::log_format("Web 面板登录成功：{}（{}）", &[&principal.name, &ip]);
             audit::record(
                 &panel.base,
@@ -1320,7 +1378,9 @@ fn login(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
             )
         }
         None => {
-            panel.logins.record_failure(&ip);
+            panel.logins.record_failure(&acct_key);
+            panel.ip_logins.record_failure(&ip);
+            panel.user_delay.record_failure(&user);
             util::log_format("Web 面板登录失败：{}（{}）", &[&user, &ip]);
             audit::record(
                 &panel.base,
@@ -4127,6 +4187,13 @@ fn user_list(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
             if let Some(list) = data.get_mut("users").and_then(|v| v.as_array_mut()) {
                 list.insert(0, admin);
             }
+            // 本机屏蔽名单（不在 users 列表里；前端单独列出并允许解除）
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert(
+                    "blockedUsers".to_string(),
+                    json!(crate::panel_users::blocked_list(panel.base())),
+                );
+            }
             json_result(0, "", Some(data))
         }
         Err(e) => json_error(500, &e),
@@ -4223,6 +4290,7 @@ fn user_save(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
         Ok(()) => {
             // 权限/启用状态变更：该用户已有会话立即失效（下次登录取新快照）
             invalidate_user_cache();
+            crate::panel_users::invalidate_summary();
             if panel
                 .tokens
                 .revoke_where(|p| !p.is_admin && p.name.eq_ignore_ascii_case(&name))
@@ -4254,6 +4322,7 @@ fn user_delete(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
         Ok(()) => {
             // 用户删除后其会话立即失效
             invalidate_user_cache();
+            crate::panel_users::invalidate_summary();
             if panel
                 .tokens
                 .revoke_where(|p| !p.is_admin && p.name.eq_ignore_ascii_case(&name))
@@ -4263,6 +4332,66 @@ fn user_delete(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
             }
             util::log_format("面板用户已删除：{}", &[&name]);
             json_result(0, "已删除", None)
+        }
+        Err(e) => json_error(400, &e),
+    }
+}
+
+/// 本机屏蔽/解除屏蔽面板用户（仅内置管理员）：
+/// 屏蔽后该用户在**本机**不可登录（登录直接拒绝），平台下发/同步也会跳过它。
+fn user_block(panel: &WebPanel, ctx: &Ctx) -> ActionResult {
+    if !panel.check_auth(ctx) {
+        return json_error(401, "Unauthorized");
+    }
+    let Some(body) = json_body(ctx) else {
+        return json_error(400, "缺少请求体");
+    };
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return json_error(400, "缺少用户名");
+    }
+    let blocked = body.get("blocked").and_then(|v| v.as_bool()).unwrap_or(true);
+    let cfg = panel.manager.config();
+    if name.eq_ignore_ascii_case(cfg.web_user_name.trim()) {
+        return json_error(400, "内置管理员不能屏蔽");
+    }
+    match crate::panel_users::set_blocked(panel.base(), &name, blocked) {
+        Ok(()) => {
+            invalidate_user_cache();
+            crate::panel_users::invalidate_summary();
+            if blocked {
+                // 屏蔽即删除本地记录，保证不可登录；同时吊销其已有会话
+                if let Err(e) = audit::delete_user(panel.base(), &name)
+                    && !e.contains("不存在")
+                {
+                    util::log_error(&format!("本机屏蔽 {}：删除本地用户记录失败：{e}", name));
+                }
+                if panel
+                    .tokens
+                    .revoke_where(|p| !p.is_admin && p.name.eq_ignore_ascii_case(&name))
+                    > 0
+                {
+                    panel.save_sessions();
+                }
+            }
+            util::log_format(
+                "面板用户本机屏蔽：{} → {}",
+                &[&name, if blocked { "屏蔽" } else { "解除" }],
+            );
+            json_result(
+                0,
+                if blocked {
+                    "已在本机屏蔽该用户（本机不可登录，平台下发也跳过）"
+                } else {
+                    "已解除本机屏蔽（若为平台用户，下一次平台同步会重新下发）"
+                },
+                None,
+            )
         }
         Err(e) => json_error(400, &e),
     }
@@ -5089,9 +5218,144 @@ mod tests {
         );
         assert_eq!(body_json(blocked)["code"], 429);
 
-        // 成功记录会清除限流（模拟另一 IP）
-        panel.logins.record_success("10.0.0.1");
-        assert!(!panel.logins.is_blocked("10.0.0.1"));
+        // 成功记录会清除限流（模拟另一 IP + 同账号）
+        let key = login_key("10.0.0.1", "admin");
+        panel.logins.record_success(&key);
+        assert!(!panel.logins.is_blocked(&key));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 本机屏蔽的用户：即使记录还在也不能登录（登录直接拒绝）；解除后可正常登录。
+    #[test]
+    fn blocked_user_cannot_login() {
+        let (panel, dir) = panel_with_default_password();
+        crate::audit::save_user(
+            panel.base(),
+            "blocked1",
+            Some("pw12345"),
+            &["logs".to_string()],
+            true,
+            "",
+        )
+        .unwrap();
+
+        // 未屏蔽时可登录
+        let ok = login(
+            &panel,
+            &context(
+                "POST",
+                "/api/login",
+                r#"{"user":"blocked1","password":"pw12345"}"#,
+                None,
+            ),
+        );
+        assert_eq!(body_json(ok)["code"], 0);
+
+        // 管理员经面板接口屏蔽
+        let admin = panel.issue_token("admin", "admin").unwrap();
+        let blocked = user_block(
+            &panel,
+            &context(
+                "POST",
+                "/star/userBlock",
+                r#"{"name":"blocked1","blocked":true}"#,
+                Some(&admin),
+            ),
+        );
+        assert_eq!(body_json(blocked)["code"], 0);
+        assert!(crate::panel_users::is_blocked(panel.base(), "blocked1"));
+
+        // 登录被拒（401，不是限流 429）
+        let denied = login(
+            &panel,
+            &context(
+                "POST",
+                "/api/login",
+                r#"{"user":"blocked1","password":"pw12345"}"#,
+                None,
+            ),
+        );
+        assert_eq!(body_json(denied)["code"], 401);
+
+        // 解除屏蔽后恢复（本地用户记录已被删，需要重新添加）
+        let unblocked = user_block(
+            &panel,
+            &context(
+                "POST",
+                "/star/userBlock",
+                r#"{"name":"blocked1","blocked":false}"#,
+                Some(&admin),
+            ),
+        );
+        assert_eq!(body_json(unblocked)["code"], 0);
+        assert!(!crate::panel_users::is_blocked(panel.base(), "blocked1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 限流按「IP + 账号」隔离：同出口 IP 下别人的失败不得连带锁死其他账号（防 DoS 放大）。
+    #[test]
+    fn login_block_is_scoped_to_ip_and_account() {
+        let (panel, dir) = panel_with_default_password();
+
+        // 同一 IP 对 admin 连续失败 5 次 → 该 IP 的 admin 被锁
+        for _ in 0..5 {
+            let result = login(
+                &panel,
+                &context("POST", "/api/login", r#"{"user":"admin","password":"bad"}"#, None),
+            );
+            assert_eq!(body_json(result)["code"], 401);
+        }
+        let blocked = login(
+            &panel,
+            &context("POST", "/api/login", r#"{"user":"admin","password":"admin"}"#, None),
+        );
+        assert_eq!(body_json(blocked)["code"], 429, "同 IP 同账号应被封禁");
+
+        // 同 IP 的其他账号不受影响：凭据错是 401，而不是 429
+        let other = login(
+            &panel,
+            &context("POST", "/api/login", r#"{"user":"someone","password":"bad"}"#, None),
+        );
+        assert_eq!(body_json(other)["code"], 401, "同 IP 其他账号不应被连带封禁");
+
+        // 其他 IP 的 admin 也不受影响
+        let other_ip = login(
+            &panel,
+            &context_from(
+                "192.168.1.200:50000",
+                "POST",
+                "/api/login",
+                r#"{"user":"admin","password":"admin"}"#,
+                None,
+            ),
+        );
+        assert_eq!(body_json(other_ip)["code"], 0, "其他 IP 的同账号不应被连带封禁");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// IP 全局兜底：同一 IP 轮换账号扫库（50 次失败）后才整体封禁。
+    #[test]
+    fn login_ip_fallback_blocks_after_many_accounts() {
+        let (panel, dir) = panel_with_default_password();
+
+        for i in 0..50 {
+            let body = format!(r#"{{"user":"nobody{i}","password":"bad"}}"#);
+            let result = login(&panel, &context("POST", "/api/login", &body, None));
+            assert_eq!(
+                body_json(result)["code"],
+                401,
+                "第 {} 次失败不应提前封禁",
+                i + 1
+            );
+        }
+        let blocked = login(
+            &panel,
+            &context("POST", "/api/login", r#"{"user":"admin","password":"admin"}"#, None),
+        );
+        assert_eq!(body_json(blocked)["code"], 429, "同 IP 全局兜底应封禁");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

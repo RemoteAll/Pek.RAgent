@@ -3858,12 +3858,23 @@ function renderUsers(){
   const actions=builtin
    ? `<button class="btn btn-secondary btn-sm" onclick="userAdminEdit('${escAttr(u.userName)}')">编辑</button>`
    : `<button class="btn btn-secondary btn-sm" onclick="userEdit('${escAttr(u.userName)}')">编辑</button>
+      <button class="btn btn-secondary btn-sm" onclick="userBlock('${escAttr(u.userName)}',true)">🚫 本机屏蔽</button>
       <button class="btn btn-danger btn-sm" onclick="userDelete('${escAttr(u.userName)}')">删除</button>`;
   rows+=`<tr>
    <td>${head}${u.remark?` <span class="text-muted" style="font-size:12px">（${esc(u.remark)}）</span>`:''}</td>
    <td style="font-size:12px">${permCell}</td>
    <td>${u.enabled?'<span class="text-green">✅ 启用</span>':'<span class="text-red">⛔ 禁用</span>'}</td>
    <td class="fm-row-actions">${actions}</td>
+  </tr>`;
+ });
+ // 本机屏蔽名单单独成行（不在用户表里；平台下发也会被跳过）
+ (d.blockedUsers||[]).forEach(name=>{
+  if((d.users||[]).some(u=>String(u.userName||'').toLowerCase()===String(name).toLowerCase())) return;
+  rows+=`<tr>
+   <td>🚫 ${esc(name)} <span class="text-muted" style="font-size:11px">(本机屏蔽)</span></td>
+   <td style="font-size:12px"><span class="text-muted">—</span></td>
+   <td><span class="text-red">⛔ 本机屏蔽</span></td>
+   <td class="fm-row-actions"><button class="btn btn-secondary btn-sm" onclick="userBlock('${escAttr(name)}',false)">解除屏蔽</button></td>
   </tr>`;
  });
  let html=`<div class="glass-card card">
@@ -3880,6 +3891,7 @@ function renderUsers(){
   </table></div>
   <div class="text-muted" style="margin-top:10px;font-size:12px">内置管理员（配置文件凭据）拥有全部权限且不可删除（可在此编辑用户名/密码）；其余用户登录后仅能看到被勾选的菜单，越权请求会被服务端拒绝并记入操作日志。</div>
   <div class="text-muted" style="margin-top:6px;font-size:12px">登录会话默认保持 12 小时（滑动续期，期间用过面板就不掉线；重启/升级服务无需重新登录），可在「配置」页 WebSessionHours 调整；改密码或「退出所有设备」会立即注销其它会话。</div>
+  <div class="text-muted" style="margin-top:6px;font-size:12px">接入了平台的节点：平台会统一下发用户（全量对齐只清理平台下发的用户，本地面板新增的用户保留）；与本地面板用户同名时保留本地（不覆盖本地密码/权限）。<br>「本机屏蔽」= 仅本机不允许该用户登录（本地记录删除、平台下发也会跳过），不影响平台上该用户；解除后若它是平台用户，下次平台同步会重新下发。</div>
  </div>`;
  $('panel-users').innerHTML=html;
 }
@@ -3973,6 +3985,19 @@ function userDelete(name){
   if(j.code!==0){showToast(j.message||'删除失败','error');return}
   showToast('已删除','success');loadUsers();
  });
+}
+
+// 本机屏蔽/解除屏蔽（仅本机不可登录；平台下发也会跳过）
+function userBlock(name,blocked){
+ showModal(blocked?'本机屏蔽用户':'解除本机屏蔽',
+  blocked
+   ? `确定在<b>本机</b>屏蔽用户 <b>${esc(name)}</b>？<br><span class="text-muted">该用户在本机不可登录（本地记录会被删除），平台下发/同步也会跳过它；仅影响本机，不影响平台上该用户。</span>`
+   : `解除用户 <b>${esc(name)}</b> 的本机屏蔽？<br><span class="text-muted">若为平台统一用户，下一次平台同步会重新下发（密码以平台为准）；若为本地用户，需重新添加。 </span>`,
+  blocked?'确定屏蔽':'解除屏蔽',async()=>{
+   const j=await api('/star/userBlock',{method:'POST',body:JSON.stringify({name,blocked})});
+   if(j.code!==0){showToast(j.message||'操作失败','error');return}
+   showToast(j.message||'已操作','success');loadUsers();
+  });
 }
 
 
