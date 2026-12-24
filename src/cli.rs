@@ -690,6 +690,17 @@ fn cmd_add_service(base: &Path, args: &[String]) -> i32 {
 
     let mut cfg = AgentConfig::load(base);
     let existed = cfg.find_app(name).is_some();
+    // 防「误改别人的服务」：子服务按**名称**唯一（配置 / 影子目录 / StartService 都按名字），
+    // 同名条目已指向另一个工作目录时**拒绝**（与面板「从目录安装」同一口径）——
+    // 现场：A 项目装过 HlktechIotMqtt，B 项目又用同名注册 → 会把 A 的程序路径与目录改成 B 的，
+    // 结果 A 的服务被拉到 B 去跑。同目录重装 / 升级照旧（不拦）。
+    if let Some(other) = conflicting_service_dir(&cfg, base, name, dir) {
+        println!("注册被拒绝：已存在同名子服务 [{name}]，工作目录是 {other}，与本次目录不同");
+        println!("  子服务按名称唯一，跨目录同名会把别人的服务改成你的目录（A 项目被搬到 B 项目）。");
+        println!("  处理：① 同机多套请换名称（本仓库安装脚本用 --instance <TAG> 给服务名加后缀）；");
+        println!("        ② 真要搬目录：先在旧部署执行 --unregister 删掉旧条目，再用同名注册。");
+        return 1;
+    }
     if !cfg.upsert_app(name, file, dir, pargs) {
         println!("注册失败：服务名称与程序路径不能为空");
         return 1;
@@ -717,6 +728,31 @@ fn cmd_add_service(base: &Path, args: &[String]) -> i32 {
     }
 
     cmd_app_op(base, AppOp::Start, name)
+}
+
+/// 同名子服务是否指向**另一个工作目录**（`-AddService` 的防误改守卫）。
+///
+/// 返回 `Some(现有工作目录)` = 要拒绝；`None` = 允许（新名称 / 同目录重装 / 本次没给目录）。
+/// 目录先 `resolve` 再 `lexical_normalize`，避免 `/opt/a`、`/opt/a/`、`../a` 这类写法误判。
+fn conflicting_service_dir(
+    cfg: &AgentConfig,
+    base: &Path,
+    name: &str,
+    dir: Option<&str>,
+) -> Option<String> {
+    let existing = cfg.find_app(name)?;
+    let want = dir.map(|d| d.trim()).filter(|d| !d.is_empty())?;
+    let want_path = crate::util::lexical_normalize(&crate::util::resolve(base, want));
+    let cur = existing
+        .working_directory
+        .as_deref()
+        .map(|w| crate::util::lexical_normalize(&crate::util::resolve(base, w)));
+    match cur {
+        Some(c) if c == want_path => None,
+        Some(c) => Some(c.display().to_string()),
+        // 旧条目没写工作目录（C# 迁移遗留）：确认不了是不是同一套 → 也拒绝，提示先删旧条目
+        None => Some("未配置".to_string()),
+    }
 }
 
 /// 从目录安装子服务：`-AppInstall <目录> [名称] [program=相对路径] [start=0]`。
@@ -1518,6 +1554,41 @@ mod tests {
             .collect();
         let p = collect_add_service_params(&args);
         assert_eq!(p, vec!["App", "/opt/app/app"]);
+    }
+
+    #[test]
+    fn add_service_refuses_same_name_in_other_dir() {
+        // 子服务按名称唯一：同名但工作目录不同必须拒绝（否则 A 项目的服务会被改成 B 的目录）
+        let base = Path::new("/opt/star");
+        let mut cfg = AgentConfig::default();
+        assert!(cfg.upsert_app(
+            "HlktechIotMqtt",
+            "/opt/a/bin/hlktech-iot-mqtt",
+            Some("/opt/a/node1"),
+            None
+        ));
+
+        // 同名、别的目录 → 拒绝（并给出已有的那个目录）
+        let other = conflicting_service_dir(&cfg, base, "hlktechiotmqtt", Some("/opt/b/node1"));
+        assert_eq!(
+            other.as_deref().map(|s| s.replace('\\', "/")),
+            Some("/opt/a/node1".to_string()),
+            "应拒绝并回显已有目录"
+        );
+        // 同名、同一目录（重装 / 升级）→ 放行
+        assert!(
+            conflicting_service_dir(&cfg, base, "HlktechIotMqtt", Some("/opt/a/node1")).is_none(),
+            "同目录重装不能拦"
+        );
+        // 尾斜杠 / 相对写法等价 → 放行
+        assert!(
+            conflicting_service_dir(&cfg, base, "HlktechIotMqtt", Some("/opt/a/node1/")).is_none(),
+            "尾斜杠不该被当成不同目录"
+        );
+        // 不同名称 → 放行
+        assert!(conflicting_service_dir(&cfg, base, "HlktechIotMqttB", Some("/opt/b/node1")).is_none());
+        // 本次没给目录（沿用旧目录语义）→ 放行
+        assert!(conflicting_service_dir(&cfg, base, "HlktechIotMqtt", None).is_none());
     }
 
     #[test]
